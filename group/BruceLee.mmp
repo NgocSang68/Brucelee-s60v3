@@ -1,0 +1,68 @@
+TARGET          BruceLee.exe
+TARGETTYPE      exe
+UID             0x100039CE 0xE0B2C3D4
+SECUREID        0xE0B2C3D4
+CAPABILITY      None
+EPOCSTACKSIZE   0x8000
+EPOCHEAPSIZE    0x200000 0x4000000
+
+SOURCEPATH      ..\src
+SOURCE          BruceApp.cpp
+SOURCE          BruceDocument.cpp
+SOURCE          BruceAppUi.cpp
+SOURCE          BruceContainer.cpp
+SOURCE          BruceAudio.cpp
+
+SOURCEPATH      ..\engine
+SOURCE          bl4.cpp
+SOURCE          bl4cps.cpp
+SOURCE          bl4fight.cpp
+SOURCE          bl4cam.cpp
+SOURCE          bl4audio.cpp
+SOURCE          bl4gtext.cpp
+SOURCE          bl4font.cpp
+SOURCE          bl4gtxfx.cpp
+SOURCE          bl4text.cpp
+SOURCE          bl4gui.cpp
+SOURCE          bl4guires.cpp
+SOURCE          bl4lang.cpp
+SOURCE          bl4guitex.cpp
+SOURCE          bl4canvas.cpp
+SOURCE          bl4menubg.cpp
+SOURCE          bl4app.cpp
+
+SOURCEPATH      ..\data
+START RESOURCE  BruceLee.rss
+HEADER
+TARGETPATH      resource\apps
+END
+
+START RESOURCE  BruceLee_reg.rss
+TARGETPATH      \private\10003a3f\import\apps
+END
+
+START BITMAP     BruceLee_icon2.mbm
+HEADER
+TARGETPATH      \resource\apps
+SOURCEPATH      ..\gfx
+SOURCE          c24 bruce_icon.bmp
+SOURCE          8   bruce_icon_mask.bmp
+END
+
+USERINCLUDE     ..\inc
+USERINCLUDE     ..\engine
+SYSTEMINCLUDE   \epoc32\include
+
+MACRO           BL_SYMBIAN
+
+LIBRARY         euser.lib apparc.lib cone.lib eikcore.lib
+LIBRARY         avkon.lib eikcoctl.lib eikctl.lib
+LIBRARY         fbscli.lib bitgdi.lib gdi.lib
+LIBRARY         efsrv.lib ws32.lib scdv.lib hal.lib
+LIBRARY         mediaclientaudiostream.lib
+LIBRARY         remconinterfacebase.lib remconcoreapi.lib
+
+ALWAYS_BUILD_AS_ARM
+// Dong OPTION GCCE duoi day duoc BruceLee_build.bat ghi lai cho tung kieu compiler (GCCE343 / GCC15) luc build
+OPTION GCCE     -O2 -marm
+OPTION_REPLACE  ARMCC --arm -O3 -Otime --cpu 6

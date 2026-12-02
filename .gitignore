@@ -1,0 +1,64 @@
+# ==============================================================================
+# Copyrighted game assets (MUST NOT be committed to Git)
+# Keep ONLY Symbian S60 resource definitions: data/BruceLee.rss & BruceLee_reg.rss
+# ==============================================================================
+data/*
+!data/BruceLee.rss
+!data/BruceLee_reg.rss
+data/mus/
+*.blm2
+*.bls
+*.bla
+*.bset
+*.rt
+*.bait
+*.bsnd
+*.bgui
+*.blang
+*.bfont
+*.bgt
+*.wav
+*.ogg
+*.mp3
+*.apk
+*.obb
+*.zip
+*.7z
+*.rar
+
+# ==============================================================================
+# Symbian packages, signing keys, certificates, and build outputs
+# ==============================================================================
+*.sis
+*.sisx
+*.key
+*.cer
+*.pkg
+!sis/BruceLee_Lite_template.pkg
+!sis/BruceLee_template.pkg
+*.mbm
+*.rsc
+*.rsg
+*.mbg
+*.exe
+*.dll
+*.o
+*.obj
+*.a
+*.lib
+*.map
+*.d
+*.log
+
+# ==============================================================================
+# Debug dumps, screenshots, saves, and editor/OS junk
+# ==============================================================================
+*.ppm
+*.png
+*.bin
+save.bin
+e72_bench.txt
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

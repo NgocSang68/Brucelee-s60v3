@@ -1,0 +1,11 @@
+; Languages
+&EN
+; Package header (Lite installer: ONLY app binary + icon + resources ~180 KB! Copy data folder to E:\Data\BruceLee\)
+#{"BruceLee"},(0xE0B2C3D4),0,1,@VERBUILD@,TYPE=SISAPP
+%{"BruceLee Port"}
+; S60 3rd Edition
+[0x101F7961], 0, 0, 0, {"Series60ProductID"}
+"@SDK@\epoc32\release\@PLAT@\urel\BruceLee.exe" -"!:\sys\bin\BruceLee.exe"
+"@SDK@\epoc32\data\z\resource\apps\BruceLee.rsc" -"!:\resource\apps\BruceLee.rsc"
+"@SDK@\epoc32\data\z\private\10003a3f\import\apps\BruceLee_reg.rsc" -"!:\private\10003a3f\import\apps\BruceLee_reg.rsc"
+"@SDK@\epoc32\data\z\resource\apps\BruceLee_icon2.mbm" -"!:\resource\apps\BruceLee_icon2.mbm"
