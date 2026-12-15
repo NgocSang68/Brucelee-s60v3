@@ -15,6 +15,74 @@ static const char* const KBgPics[7] = {
     "bl_gui_backgrond_statics"
 };
 
+// Per-artwork horizontal start sx0 for 280x320 Bruce Lee crop on 240x320 portrait (0.857 aspect, matching E72's 0.889!).
+// Paired with seamless luminance-extracted black ink brushstroke from sx=312..480 on the right edge (identical look to 320x240!).
+static const short KBgPortraitCropX[7] = {
+    4,    // mainmenu:   [4..284)   full high-kick pose (head + torso + leg) on left
+    14,   // playmenu:   [14..294)  spinning high kick on left
+    20,   // storymode:  [20..300)  iconic close-up face
+    0,    // arcademode: [0..280)   fighting stance
+    26,   // vsmode:     [26..306)  flying jump-kick
+    48,   // practice:   [48..328)  side stance + reaching arm
+    8     // statics:    [8..288)   profile portrait
+};
+
+// Render 480x320 menu artwork onto native portrait (e.g. 240x320) preserving BOTH:
+// (1) Bruce Lee on the left at natural ~0.857 aspect (matching E72's 0.889), AND
+// (2) the iconic curved black ink brushstroke + splatters on the right behind right-aligned menus (zero seam!).
+static void render_portrait_menu_bg(BLCanvas* cv, const BLGuiImg* img, int picIdx, int alpha, bool alphaBlend) {
+    if (!cv || !cv->fb || !img || !img->argb || img->w < 480 || img->h < 320 || alpha <= 0) return;
+    const int cropW = 280;
+    int sx0 = KBgPortraitCropX[(picIdx >= 0 && picIdx < 7) ? picIdx : 0];
+    if (sx0 + cropW > img->w) sx0 = img->w - cropW;
+    BLC_DrawSpriteFull(cv, img, sx0, 0, cropW, 320, alpha, alphaBlend);
+
+    // Overlay luminance-extracted jet-black ink brushstroke & splatters from right side onto right band (zero seam!)
+    const int dw = cv->dispW, dh = cv->dispH;
+    const int xStart = (dw * 144) / 240; // right 40% of portrait display (matches 320x240 ink ribbon position)
+    const int bandW = dw - xStart;
+    if (bandW <= 8 || dh <= 0) return;
+    // Start at sx=332 (344 on vsmode so Bruce's boot tip never enters the ink mask); valid artwork is 480x320 inside 512x512!
+    const int inkSrcX0 = (picIdx == 4) ? 344 : 332;
+    const int inkSrcW = 480 - inkSrcX0;
+    const int stepX = (inkSrcW << 16) / bandW;
+    const int stepY = (320 << 16) / dh;
+    const unsigned a8 = (unsigned)(alpha >= 255 ? 256 : (alpha + (alpha >> 7)));
+    const BLCRect& cl = cv->clip[cv->depth];
+    int y0 = cl.y0 > 0 ? cl.y0 : 0;
+    int y1 = cl.y1 < dh ? cl.y1 : dh;
+    int dx0 = cl.x0 > xStart ? cl.x0 : xStart;
+    int dx1 = cl.x1 < dw ? cl.x1 : dw;
+    if (dx0 >= dx1 || y0 >= y1) return;
+
+    for (int y = y0; y < y1; ++y) {
+        int sy = (y * stepY) >> 16;
+        if (sy >= 320) sy = 319;
+        const unsigned* srow = img->argb + sy * img->w + inkSrcX0;
+        unsigned* drow = cv->fb + y * dw;
+        int u = (dx0 - xStart) * stepX;
+        for (int x = dx0; x < dx1; ++x, u += stepX) {
+            int ix = u >> 16;
+            if (ix >= inkSrcW) ix = inkSrcW - 1;
+            unsigned sp = srow[ix];
+            int lum = (int)((((sp >> 16) & 255u) * 77u + ((sp >> 8) & 255u) * 150u + (sp & 255u) * 29u) >> 8);
+            // Parchment (even dark shadowed parchment) has lum >= 70; only pure ink brushstroke & splatters have lum < 56!
+            if (lum >= 56) continue;
+            int edge = x - xStart;
+            int ink = (56 - lum) * 7;
+            if (ink > 255) ink = 255;
+            if (edge < 16) ink = (ink * (edge + 1)) >> 4;
+            unsigned fa = ((unsigned)ink * a8) >> 8;
+            if (fa == 0u) continue;
+            unsigned ia = 256u - (fa + (fa >> 7));
+            unsigned d = drow[x];
+            unsigned rb = (((d & 0x00FF00FFu) * ia) >> 8) & 0x00FF00FFu;
+            unsigned g_ = (((d & 0x0000FF00u) * ia) >> 8) & 0x0000FF00u;
+            drow[x] = 0xFF000000u | rb | g_;
+        }
+    }
+}
+
 // Compact edge-only vignette alpha cache for 320x240 display (~24 KB, zero heap allocs).
 // bl_gui_backgrond_black_filter is 100% pure black (RGB==0) with 74.9% of pixels having sa<=3 in the center oval.
 static int           g_vigReady = 0;
@@ -148,20 +216,24 @@ void BLMenuBg_Render(BLMenuBg* bg, BLCanvas* cv, BLGuiTexPack* tp, unsigned nowM
     }
 
     // Crossfade over 3000 ms (0x216588)
+    const bool isPortrait = (cv->dispW < cv->dispH);
     unsigned dt = nowMs - bg->lastSwitchMs;
     BLGuiImg curImg;
     if (dt >= 3000u || bg->prevPic == bg->curPic) {
         if (BLGT_Get(tp, KBgPics[bg->curPic], &curImg)) {
-            BLC_DrawSprite(cv, &curImg, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, 255, false);
+            if (isPortrait) render_portrait_menu_bg(cv, &curImg, bg->curPic, 255, false);
+            else            BLC_DrawSprite(cv, &curImg, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, 255, false);
         }
     } else {
         BLGuiImg prevImg;
         if (BLGT_Get(tp, KBgPics[bg->prevPic], &prevImg)) {
-            BLC_DrawSprite(cv, &prevImg, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, 255, false);
+            if (isPortrait) render_portrait_menu_bg(cv, &prevImg, bg->prevPic, 255, false);
+            else            BLC_DrawSprite(cv, &prevImg, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, 255, false);
         }
         int alpha = (int)((dt * 255u) / 3000u);
         if (BLGT_Get(tp, KBgPics[bg->curPic], &curImg)) {
-            BLC_DrawSprite(cv, &curImg, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, alpha, true);
+            if (isPortrait) render_portrait_menu_bg(cv, &curImg, bg->curPic, alpha, true);
+            else            BLC_DrawSprite(cv, &curImg, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, alpha, true);
         }
     }
 
@@ -193,7 +265,8 @@ void BLMenuBg_Render(BLMenuBg* bg, BLCanvas* cv, BLGuiTexPack* tp, unsigned nowM
         } else {
             BLGuiImg filt;
             if (BLGT_Get(tp, "bl_gui_backgrond_black_filter", &filt)) {
-                BLC_DrawSprite(cv, &filt, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, alpha, true);
+                if (isPortrait) BLC_DrawSpriteFull(cv, &filt, 0, 0, 480, 320, alpha, true);
+                else            BLC_DrawSprite(cv, &filt, 0.0f, 0.0f, 480.0f, 320.0f, 0, 0, 480, 320, 255, 255, 255, alpha, true);
             }
         }
     }
@@ -217,10 +290,12 @@ void BLMenuBg_Render(BLMenuBg* bg, BLCanvas* cv, BLGuiTexPack* tp, unsigned nowM
         }
     }
 
-    // Draw 4 subtle vertical film scratches (BL_GUI_line_1x1pixel)
+    // Draw 4 subtle vertical film scratches (BL_GUI_line_1x1pixel) across full display height
+    const float scratchY0 = isPortrait ? -((float)cv->vpY / cv->scaleY) : 0.0f;
+    const float scratchH  = isPortrait ? ((float)cv->dispH / cv->scaleY) : 320.0f;
     for (int i = 0; i < 4; ++i) {
         int a = (int)(bg->scratches[i].alpha * 255.0f);
-        if (a > 0) BLC_DrawRect(cv, bg->scratches[i].x, 0.0f, 1.0f, 320.0f, 220, 210, 190, a);
+        if (a > 0) BLC_DrawRect(cv, bg->scratches[i].x, scratchY0, 1.0f, scratchH, 220, 210, 190, a);
     }
 
     // Draw dust speckles from BL_GUI_noise (8 sub-tiles, 97.3% alpha=0 -> direct fast 1:1 blit via refW/dispW scale!)

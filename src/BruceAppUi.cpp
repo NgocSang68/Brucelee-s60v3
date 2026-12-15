@@ -1,7 +1,9 @@
 #include <avkon.hrh>
+#include <akndef.h>
 #include <eikenv.h>
 #include <eikspane.h>
 #include <eikbtgpc.h>
+#include <w32std.h>
 #include <remconinterfaceselector.h>
 #include <remconcoreapitarget.h>
 #include "BruceAppUi.h"
@@ -13,23 +15,32 @@ void CBruceAppUi::ConstructL()
     iContainer = NULL;
     iRemConSelector = NULL;
     iRemConTarget = NULL;
-    // Lock 320x240 landscape on both native landscape (Nokia E72) and portrait S60v3 devices
-    TRAPD(oriErr, SetOrientationL(CAknAppUiBase::EAppUiOrientationLandscape));
+    // v0.52.0 Auto-Fit Screen Engine: respect device native orientation (320x240 landscape E72/E71/E63,
+    // 240x320 native portrait 5320/N95/N82/E52, 640x480 landscape Nokia E6-00, etc.)
+    TRAPD(oriErr, SetOrientationL(CAknAppUiBase::EAppUiOrientationUnspecified));
     (void)oriErr;
-    // an thanh tieu de de co them cho man hinh (van giu softkey Exit)
+    // Hide status pane & softkey bar for true full-screen output across S60v3 FP1/FP2 & Symbian Anna/Belle
     if (StatusPane())
         {
         StatusPane()->MakeVisible(EFalse);
         }
-    // toan man hinh 320x240: an luon thanh softkey (thoat bang softkey phai / phim C)
     if (Cba())
         {
         Cba()->MakeVisible(EFalse);
         }
-    iContainer = CBruceContainer::NewL(ApplicationRect());
+    TRect fullRect = ApplicationRect();
+    if (iEikonEnv && iEikonEnv->ScreenDevice())
+        {
+        TSize scrSz = iEikonEnv->ScreenDevice()->SizeInPixels();
+        if (scrSz.iWidth > 0 && scrSz.iHeight > 0)
+            {
+            fullRect = TRect(TPoint(0, 0), scrSz);
+            }
+        }
+    iContainer = CBruceContainer::NewL(fullRect);
     AddToStackL(iContainer);
 
-    // Register Symbian RemCon Core API Target so Nokia E72 hardware side volume buttons adjust game audio
+    // Register Symbian RemCon Core API Target so hardware side volume buttons adjust game audio
     TRAPD(rcErr,
         iRemConSelector = CRemConInterfaceSelector::NewL();
         iRemConTarget = CRemConCoreApiTarget::NewL(*iRemConSelector, *this);
@@ -40,6 +51,29 @@ void CBruceAppUi::ConstructL()
         delete iRemConSelector;
         iRemConSelector = NULL;
         iRemConTarget = NULL;
+        }
+    }
+
+void CBruceAppUi::HandleResourceChangeL(TInt aType)
+    {
+    CAknAppUi::HandleResourceChangeL(aType);
+    if (aType == KEikDynamicLayoutVariantSwitch)
+        {
+        if (StatusPane()) StatusPane()->MakeVisible(EFalse);
+        if (Cba()) Cba()->MakeVisible(EFalse);
+        if (iContainer)
+            {
+            TRect fullRect = ApplicationRect();
+            if (iEikonEnv && iEikonEnv->ScreenDevice())
+                {
+                TSize scrSz = iEikonEnv->ScreenDevice()->SizeInPixels();
+                if (scrSz.iWidth > 0 && scrSz.iHeight > 0)
+                    {
+                    fullRect = TRect(TPoint(0, 0), scrSz);
+                    }
+                }
+            iContainer->HandleScreenResize(fullRect);
+            }
         }
     }
 

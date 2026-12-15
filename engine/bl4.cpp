@@ -1037,7 +1037,7 @@ void BL4_Clear(BL4Ctx* c, u32 color) {
     }
     fastFill32((u32*)c->zb, n >> 1, 0u);
     if (n & 1) c->zb[n - 1] = 0;
-    g_zbCleanCleared = (c->w == 320 && c->h == 240) ? 1 : 0;
+    g_zbCleanCleared = (c->w > 0 && c->h > 0 && c->w <= BL4_MAX_W && c->h <= BL4_MAX_H && (c->w & 7) == 0 && (c->h & 7) == 0) ? 1 : 0;
 }
 void BL4_ClearScene(BL4Ctx* c, u32 color, int clearColor) {
     BL4_BeginFrame(c);
@@ -1056,7 +1056,7 @@ void BL4_ClearScene(BL4Ctx* c, u32 color, int clearColor) {
     }
     fastFill32((u32*)c->zb, n >> 1, 0u);
     if (n & 1) c->zb[n - 1] = 0;
-    g_zbCleanCleared = (sw == 320 && sh == 240) ? 1 : 0;
+    g_zbCleanCleared = (sw > 0 && sh > 0 && sw <= BL4_MAX_W && sh <= BL4_MAX_H && (sw & 7) == 0 && (sh & 7) == 0) ? 1 : 0;
 }
 void BL4_ExpandScene(BL4Ctx* c) {
     if (c->sceneScale <= 0) return;
@@ -1097,11 +1097,12 @@ void BL4_ExpandScene(BL4Ctx* c) {
 }
 BL4_NOINLINE void BL4_Resolve(const BL4Ctx* c, u32* out, int ss) {
     int sh = ss == 1 ? 0 : (ss == 2 ? 2 : -1), n = ss*ss;
-    for (int y = 0; y < BL4_SH; ++y) for (int x = 0; x < BL4_SW; ++x) {
+    int ow = c->w / ss, oh = c->h / ss;
+    for (int y = 0; y < oh; ++y) for (int x = 0; x < ow; ++x) {
         u32 r = 0, g = 0, b = 0;
         for (int j = 0; j < ss; ++j) for (int i = 0; i < ss; ++i) { u32 p = c->fb[(y*ss+j)*c->w + x*ss+i]; r += (p>>16)&255; g += (p>>8)&255; b += p&255; }
         if (sh >= 0) { r = (r + (n>>1)) >> sh; g = (g + (n>>1)) >> sh; b = (b + (n>>1)) >> sh; } else { r = (r + n/2)/n; g = (g + n/2)/n; b = (b + n/2)/n; }
-        out[y*BL4_SW+x] = (r<<16)|(g<<8)|b;
+        out[y*ow+x] = (r<<16)|(g<<8)|b;
     }
 }
 
@@ -1115,11 +1116,12 @@ static TV  g_tv[3000];       /* aliased cleanly by FastVtx/LitVtx/ShVtx during t
 static s32 g_tvCam[3000][3]; /* cold: sequential write-only (ARM1176 no-write-allocate!), only read on rare ~0.2% clipped tris */
 static s16 g_tvH[3000][3];   /* cold: ONLY used by 32-bit bilinear L5..L8 path */
 
-/* Lightweight 2.4 KB closeup-only 8x8 Hi-Z (40x30): ONLY activated when fighters cover >=48% of screen (closeup/grabs/intros!).
- * At normal fight distance (12-18% coverage), g_hizValid stays 0 -> ZERO 307 KB DRAM ZB re-scan & ZERO per-tri 40x30 tile loops! */
+/* Lightweight closeup-only 8x8 Hi-Z (up to 40x40 = 3.2 KB, supports both 320x240 landscape & 240x320 portrait!):
+ * Encodes (w<<16)|h in g_hizValid when active (0 when off) -> single-compare check in ARMv6 ASM with 0 extra cycles! */
 static int g_hizValid = 0;
-static u16 g_tileMinZ[40 * 30];
-static int g_chBx0 = 320, g_chBy0 = 240, g_chBx1 = -1, g_chBy1 = -1;
+static int g_hizTilesX = 40, g_hizTilesY = 30;
+static u16 g_tileMinZ[40 * 40];
+static int g_chBx0 = 320, g_chBy0 = 320, g_chBx1 = -1, g_chBy1 = -1;
 
 static inline void expandCharBbox(int x0, int y0, int x1, int y1) {
     if (x0 < g_chBx0) g_chBx0 = x0;
@@ -1130,24 +1132,28 @@ static inline void expandCharBbox(int x0, int y0, int x1, int y1) {
 
 void BL4_UpdateHiZ(const BL4Ctx* C) {
     g_hizValid = 0;
-    if (!C || !C->zb || C->w != 320 || C->h != 240 || !g_zbCleanCleared) return;
+    if (!C || !C->zb || !g_zbCleanCleared) return;
+    const int cw = C->w, ch = C->h;
+    if (cw <= 0 || ch <= 0 || cw > BL4_MAX_W || ch > BL4_MAX_H || (cw & 7) || (ch & 7)) return;
     if (g_chBx0 > g_chBx1 || g_chBy0 > g_chBy1) return;
     int bw = g_chBx1 - g_chBx0 + 1, bh = g_chBy1 - g_chBy0 + 1;
-    if (bw * bh < 36864) return; /* only worth tile checks during closeups (>=48% screen)! */
+    if (bw * bh < ((cw * ch) * 12) / 25) return; /* only worth tile checks during closeups (>=48% screen)! */
+    const int tilesX = cw >> 3, tilesY = ch >> 3;
+    const int nTileWords = (tilesX * tilesY + 1) >> 1;
     u32* mn32 = (u32*)g_tileMinZ;
-    for (int i = 0; i < 600; ++i) mn32[i] = 0u;
+    for (int i = 0; i < nTileWords; ++i) mn32[i] = 0u;
     int tx0 = g_chBx0 >> 3, tx1 = g_chBx1 >> 3;
     int ty0 = g_chBy0 >> 3, ty1 = g_chBy1 >> 3;
-    if (tx0 < 0) tx0 = 0; if (tx1 > 39) tx1 = 39;
-    if (ty0 < 0) ty0 = 0; if (ty1 > 29) ty1 = 29;
+    if (tx0 < 0) tx0 = 0; if (tx1 >= tilesX) tx1 = tilesX - 1;
+    if (ty0 < 0) ty0 = 0; if (ty1 >= tilesY) ty1 = tilesY - 1;
     int solidTiles = 0;
     for (int ty = ty0; ty <= ty1; ++ty) {
-        const u16* rowBase = C->zb + (ty << 3) * 320;
-        u16* mnRow = g_tileMinZ + ty * 40;
+        const u16* rowBase = C->zb + (ty << 3) * cw;
+        u16* mnRow = g_tileMinZ + ty * tilesX;
         for (int tx = tx0; tx <= tx1; ++tx) {
             const u16* p = rowBase + (tx << 3);
             u32 mn = 0xFFFFu;
-            for (int r = 0; r < 8; ++r, p += 320) {
+            for (int r = 0; r < 8; ++r, p += cw) {
                 const u32* p32 = (const u32*)p;
                 u32 w0 = p32[0], w1 = p32[1], w2 = p32[2], w3 = p32[3];
                 if (!w0 || !w1 || !w2 || !w3) { mn = 0u; goto hiz_tile_done; }
@@ -1165,19 +1171,24 @@ void BL4_UpdateHiZ(const BL4Ctx* C) {
             mnRow[tx] = (u16)mn;
         }
     }
-    if (solidTiles >= 40) g_hizValid = 1;
+    if (solidTiles >= 40) {
+        g_hizTilesX = tilesX;
+        g_hizTilesY = tilesY;
+        g_hizValid = (cw << 16) | ch;
+    }
 }
 
 #if BL4_ARMV6
 static BL4_NOIPA __attribute__((used)) int hizOccluded16(int X0, int X1, int ys, int ye, s32 izMax) __asm__("bl4_hiz_occ16");
 #endif
 static BL4_NOIPA int hizOccluded16(int X0, int X1, int ys, int ye, s32 izMax) {
+    const int tilesX = g_hizTilesX, tilesY = g_hizTilesY;
     int tx0 = X0 >> 3, tx1 = X1 >> 3, ty0 = ys >> 3, ty1 = (ye - 1) >> 3;
-    if (tx0 < 0) tx0 = 0; if (tx1 > 39) tx1 = 39;
-    if (ty0 < 0) ty0 = 0; if (ty1 > 29) ty1 = 29;
+    if (tx0 < 0) tx0 = 0; if (tx1 >= tilesX) tx1 = tilesX - 1;
+    if (ty0 < 0) ty0 = 0; if (ty1 >= tilesY) ty1 = tilesY - 1;
     const int zTriMax = (izMax >> 10) + 2;
     for (int ty = ty0; ty <= ty1; ++ty) {
-        const u16* mnRow = g_tileMinZ + ty * 40;
+        const u16* mnRow = g_tileMinZ + ty * tilesX;
         for (int tx = tx0; tx <= tx1; ++tx) {
             if ((int)mnRow[tx] < zTriMax) return 0;
         }
@@ -1908,7 +1919,7 @@ static BL4_NOINLINE int computeSkinAllInGuard(const BL4Ctx* C, const BL4Model* m
     if (zSafe < NEAR16 || (u32)zSafe >= (1u << 27)) { expandCharBbox(0, 0, C->w - 1, C->h - 1); return 0; }
     /* Wide 2x guard band when zSafe >= 40 cm & foc <= 512: guarantees |sx4|,|sy4| <= 12,800 (s16 diff <= 25,600 < 32,767!)
      * Keeps live close-combat frames (d=120..185 cm) on 0-clip skinFastVtxAllIn_ARM + drawFastTrisAllIn! */
-    const int wideOk = (zSafe >= (40 << 16) && C->cam.foc <= 512 && C->w <= 320 && C->h <= 240);
+    const int wideOk = (zSafe >= (40 << 16) && C->cam.foc <= 512 && C->w <= BL4_MAX_W && C->h <= BL4_MAX_H);
     const s32 gxLim = wideOk ? (C->gx << 1) : C->gx;
     const s32 gyLim = wideOk ? (C->gy << 1) : C->gy;
     const s32 gx = (s32)(((s64)gxLim * zSafe) >> 16);
@@ -1930,12 +1941,14 @@ static BL4_NOINLINE int computeSkinAllInGuard(const BL4Ctx* C, const BL4Model* m
     return 1;
 }
 
-void BL4_BeginFrame(BL4Ctx* /*C*/) {
+void BL4_BeginFrame(BL4Ctx* C) {
     g_swCache[0].valid = 0; g_swCache[1].valid = 0;
     g_swCache[0].preValid = 0; g_swCache[1].preValid = 0;
     g_hizValid = 0;
     g_zbCleanCleared = 0;
-    g_chBx0 = 320; g_chBy0 = 240; g_chBx1 = -1; g_chBy1 = -1;
+    g_chBx0 = (C && C->w > 0) ? C->w : BL4_MAX_W;
+    g_chBy0 = (C && C->h > 0) ? C->h : BL4_MAX_H;
+    g_chBx1 = -1; g_chBy1 = -1;
 }
 
 static BL4SkinSlot* getSkinSlot(const BL4Model* m, const BL4Pose* P, const s32* place) {
@@ -8120,12 +8133,10 @@ static BL4_NOIPA __attribute__((used)) BL4_HOT void rasterSceneFastAff16(BL4Ctx*
         "ble    99f\n\t"
         "10:\n\t"
         "ldr    lr,  [lr, #12]\n\t"             /* &g_hizValid */
-        "cmp    r2,  #320\n\t"                  /* fills ldr lr slot! */
+        "orr    r0,  r3,  r2,  lsl #16\n\t"     /* (sw<<16)|sh — fills ldr lr slot! */
         "ldr    lr,  [lr]\n\t"
-        "cmpeq  r3,  #240\n\t"                  /* fills ldr lr slot! */
+        "cmp    r0,  lr\n\t"                    /* matches ONLY when g_hizValid == (sw<<16)|sh! */
         "bne    11f\n\t"
-        "cmp    lr,  #0\n\t"
-        "beq    11f\n\t"
         "str    r11, [sp, #0]\n\t"              /* 5th arg: izMax */
         "mov    r0,  r1\n\t"                    /* X0 */
         "mov    r1,  r12\n\t"                   /* X1 */
@@ -8673,7 +8684,7 @@ static BL4_NOINLINE BL4_HOT void rasterSceneFastAff16(BL4Ctx* C, const TV* A, co
     s32 izMin = A->iz < B->iz ? A->iz : B->iz; if (D->iz < izMin) izMin = D->iz;
     s32 izMax = A->iz > B->iz ? A->iz : B->iz; if (D->iz > izMax) izMax = D->iz;
     if (X0 == X1 && ys + 1 == ye && X0 >= 0 && X0 < sw && ((izMax >> 10) + 2) <= C->zb[ys * sw + X0]) return;
-    if (__builtin_expect(g_hizValid, 0) && sw == 320 && sh == 240 && hizOccluded16(X0, X1, ys, ye, izMax)) return;
+    if (__builtin_expect(g_hizValid == ((sw << 16) | sh), 0) && hizOccluded16(X0, X1, ys, ye, izMax)) return;
 
     SceneAffLoopCtx lc;
     lc.ys = ys; lc.ye = ye; lc.sw = sw;
@@ -10299,14 +10310,15 @@ static BL4_NOIPA void rasterScene(BL4Ctx* C, const TV* A, const TV* B, const TV*
     s32 izMin = A->iz < B->iz ? A->iz : B->iz; if (D->iz < izMin) izMin = D->iz;
     s32 izMax = A->iz > B->iz ? A->iz : B->iz; if (D->iz > izMax) izMax = D->iz;
     /* Closeup-only 8x8 Hi-Z occlusion reject (ONLY active when fighters cover >=48% of screen!) */
-    if (g_hizValid && sw == 320 && sh == 240) {
+    if (g_hizValid == ((sw << 16) | sh)) {
+        const int tilesX = g_hizTilesX, tilesY = g_hizTilesY;
         int tx0 = X0 >> 3, tx1 = X1 >> 3, ty0 = ys >> 3, ty1 = (ye - 1) >> 3;
-        if (tx0 < 0) tx0 = 0; if (tx1 > 39) tx1 = 39;
-        if (ty0 < 0) ty0 = 0; if (ty1 > 29) ty1 = 29;
+        if (tx0 < 0) tx0 = 0; if (tx1 >= tilesX) tx1 = tilesX - 1;
+        if (ty0 < 0) ty0 = 0; if (ty1 >= tilesY) ty1 = tilesY - 1;
         const int zTriMax = nodepthw ? 0 : ((izMax >> 10) + 2);
         int occ = 1;
         for (int ty = ty0; ty <= ty1 && occ; ++ty) {
-            const u16* mnRow = g_tileMinZ + ty * 40;
+            const u16* mnRow = g_tileMinZ + ty * tilesX;
             for (int tx = tx0; tx <= tx1; ++tx) {
                 if (nodepthw ? (mnRow[tx] == 0) : ((int)mnRow[tx] < zTriMax)) { occ = 0; break; }
             }

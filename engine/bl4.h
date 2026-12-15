@@ -9,6 +9,8 @@ typedef int s32; typedef unsigned int u32; typedef long long s64; typedef unsign
 
 #define BL4_SW 320
 #define BL4_SH 240
+#define BL4_MAX_W 320
+#define BL4_MAX_H 320
 #define BL4_MAXBONES 96
 #define BL4_MAXPARTS 4
 #define BL4_MAXLEV 12

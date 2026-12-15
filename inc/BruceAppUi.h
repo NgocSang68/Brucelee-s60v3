@@ -19,6 +19,7 @@ public:
 private:
     void HandleCommandL(TInt aCommand);
     void HandleForegroundEventL(TBool aForeground);
+    void HandleResourceChangeL(TInt aType);
 private:
     CBruceContainer* iContainer;
     CRemConInterfaceSelector* iRemConSelector;

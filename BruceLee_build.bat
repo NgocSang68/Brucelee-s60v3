@@ -1,7 +1,7 @@
 @echo off
 rem ============================================================
-rem BruceLee S60 v0.51.0 - build S60 3rd FP2 (.sisx)
-rem   BruceLee_Lite_GCC15.sisx = Engine binary + icon + resources (~390 KB)
+rem BruceLee S60 v0.52.0 - build S60v3 FP1/FP2 + Symbian Anna/Belle (.sisx)
+rem   BruceLee_Lite_GCC15.sisx = Engine binary + icon + resources (~420 KB)
 rem                              (copy user-supplied game data to E:\Data\BruceLee\)
 rem   BruceLee_GCC15.sisx      = Optional full bundle (only built if data\ assets exist)
 rem Auto-stages source to C:\bl_build (bldmake requires C: drive without spaces)
@@ -20,9 +20,10 @@ set "BUILD_GCCE343=0"
 set "BUILD_GCC15=1"
 
 rem Compiler flags (OPTION GCCE in staged BruceLee.mmp is replaced during build)
-rem -O2 keeps .text.hot ~12.9 KB (fits inside 16 KB L1I on Nokia E72 ARM1176JZF-S)
+rem -O2 keeps .text.hot ~12.86 KB (fits inside 16 KB L1I on Nokia E72 ARM1176JZF-S)
+rem -march=armv6 guarantees 0 ARMv6K-only instructions (runs on both ARM1136JF-S FP1 & ARM1176JZF-S FP2/Anna/Belle)
 set "FLAGS_GCCE343=-O2 -marm"
-set "FLAGS_GCC15=-O2 -marm -march=armv6zk -mtune=arm1176jzf-s -mno-apcs-frame -fomit-frame-pointer -std=gnu++98 -fpermissive -w"
+set "FLAGS_GCC15=-O2 -marm -march=armv6 -mtune=arm1176jzf-s -mno-apcs-frame -fomit-frame-pointer -std=gnu++98 -fpermissive -w"
 
 rem Self-signed dev cert password (change if using your own cert/key)
 set "CERT_PASS=12345678"
@@ -41,7 +42,7 @@ set "RES_GCC15=SKIP"
 
 echo.
 echo ============================================
-echo   BruceLee S60 v0.51.0 Build (S60v3 FP2)
+echo   BruceLee S60 v0.52.0 Build (S60v3 FP1/FP2 + Anna/Belle)
 echo ============================================
 echo SDK:  %SDK%
 echo ROOT: %ROOT%
@@ -71,7 +72,7 @@ if "%CLEAN_SDK%"=="1" (
 if "%BUILD_GCCE343%"=="1" (
     set "TAG=GCCE343"
     set "FLAGS=%FLAGS_GCCE343%"
-    set "VERBUILD=13"
+    set "VERBUILD=52"
     set "USE15=0"
     call :buildone
     if errorlevel 1 (set "RES_GCCE343=FAILED") else (set "RES_GCCE343=OK")
@@ -80,7 +81,7 @@ if "%BUILD_GCCE343%"=="1" (
 if "%BUILD_GCC15%"=="1" (
     set "TAG=GCC15"
     set "FLAGS=%FLAGS_GCC15%"
-    set "VERBUILD=51"
+    set "VERBUILD=52"
     set "USE15=1"
     call :buildone
     if errorlevel 1 (set "RES_GCC15=FAILED") else (set "RES_GCC15=OK")
@@ -103,7 +104,7 @@ echo   BUILD FAILED
 echo ============================================
 
 :end
-pause
+if not defined BL_NOPAUSE pause
 endlocal
 exit /b 0
 
@@ -182,7 +183,7 @@ if not exist my.key (
     if errorlevel 1 exit /b 1
 )
 
-rem 1) Always build LITE sisx (~390 KB: engine binary + icon + resources only)
+rem 1) Always build LITE sisx (~420 KB: engine binary + icon + resources only)
 powershell -NoProfile -Command "(Get-Content 'BruceLee_Lite_template.pkg') -replace '@SDK@', '%SDK%' -replace '@PLAT@', '%PLAT%' -replace '@VERBUILD@', '%VERBUILD%' | Set-Content -Encoding ASCII 'BruceLee_Lite_build.pkg'"
 if errorlevel 1 exit /b 1
 makesis BruceLee_Lite_build.pkg BruceLee_Lite_%TAG%.sis

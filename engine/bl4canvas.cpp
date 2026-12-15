@@ -7,11 +7,11 @@ static BLTextChunk gTxtChunks[512];
 
 static inline int to_disp_x(const BLCanvas* c, float rx) {
     float v = rx * c->scaleX;
-    return (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+    return c->vpX + (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
 }
 static inline int to_disp_y(const BLCanvas* c, float ry) {
     float v = ry * c->scaleY;
-    return (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+    return c->vpY + (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
 }
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 // Exact division by 255 for 0 <= x <= 65025 (zero __aeabi_idiv on ARM11!)
@@ -40,8 +40,20 @@ static unsigned fnv1a(const char* s) {
 void BLC_Init(BLCanvas* c, unsigned* fb, int dispW, int dispH, int refW, int refH,
               const BLFontBank* fonts, BLGTAllocFn allocFn, BLGTFreeFn freeFn, void* allocUser) {
     c->fb = fb; c->dispW = dispW; c->dispH = dispH; c->refW = refW; c->refH = refH;
-    c->scaleX = (refW > 0) ? ((float)dispW / (float)refW) : 1.0f;
-    c->scaleY = (refH > 0) ? ((float)dispH / (float)refH) : 1.0f;
+    c->vpX = 0; c->vpY = 0;
+    c->vpW = dispW; c->vpH = dispH;
+    c->scaleX = (refW > 0) ? ((float)c->vpW / (float)refW) : 1.0f;
+    c->scaleY = (refH > 0) ? ((float)c->vpH / (float)refH) : 1.0f;
+    if (dispW < dispH && dispW > 0 && dispH > 0) {
+        // Native portrait (e.g. 240x320): full-height layout (0..dispH, zero wasted bars!)
+        // with bold Candara aspect matching 320x240 (0.60 x 0.667 -> 0.900 ratio vs E72's 0.889!).
+        c->textScaleX = c->scaleX * 1.20f;
+        c->textScaleY = c->scaleX * 1.333333f;
+        if (c->textScaleY > c->scaleY) c->textScaleY = c->scaleY;
+    } else {
+        c->textScaleX = c->scaleX;
+        c->textScaleY = c->scaleY;
+    }
     c->depth = 0;
     c->offX[0] = 0.0f; c->offY[0] = 0.0f;
     c->clip[0].x0 = 0; c->clip[0].y0 = 0; c->clip[0].x1 = dispW; c->clip[0].y1 = dispH;
@@ -99,12 +111,19 @@ void BLC_PopSection(BLCanvas* c) {
 
 void BLC_DrawRect(BLCanvas* c, float rx, float ry, float rw, float rh, int r, int g, int b, int a) {
     if (!c || !c->fb || a <= 0 || rw <= 0.0f || rh <= 0.0f) return;
-    float gx = c->offX[c->depth] + rx;
-    float gy = c->offY[c->depth] + ry;
-    int x0 = to_disp_x(c, gx), y0 = to_disp_y(c, gy);
-    int x1 = to_disp_x(c, gx + rw), y1 = to_disp_y(c, gy + rh);
-    if (x1 <= x0) x1 = x0 + 1; // ensure 1px lines stay visible after 480->320 scale
-    if (y1 <= y0) y1 = y0 + 1;
+    int x0, y0, x1, y1;
+    if (c->depth == 0 && c->vpY > 0 && rx <= 0.0f && ry <= 0.0f &&
+        rw >= (float)c->refW && rh >= (float)c->refH) {
+        // Full-screen dim/clear rect covers entire portrait framebuffer (0..dispW x 0..dispH)
+        x0 = 0; y0 = 0; x1 = c->dispW; y1 = c->dispH;
+    } else {
+        float gx = c->offX[c->depth] + rx;
+        float gy = c->offY[c->depth] + ry;
+        x0 = to_disp_x(c, gx); y0 = to_disp_y(c, gy);
+        x1 = to_disp_x(c, gx + rw); y1 = to_disp_y(c, gy + rh);
+        if (x1 <= x0) x1 = x0 + 1; // ensure 1px lines stay visible after 480->320/240 scale
+        if (y1 <= y0) y1 = y0 + 1;
+    }
     const BLCRect& cl = c->clip[c->depth];
     if (x0 < cl.x0) x0 = cl.x0;
     if (y0 < cl.y0) y0 = cl.y0;
@@ -204,6 +223,25 @@ void BLC_DrawSprite(BLCanvas* c, const BLGuiImg* img,
 
     // Fast path 1: opaque, untinted, full alpha (backgrounds & opaque logos)
     if (!useAlpha && !tinted) {
+        // Ultra-fast exact 1:1 opaque copy (portrait 240x320 cropped backgrounds!)
+        if (sw == dw && sh == dh && cx0 == dx0 && cx1 == dx1) {
+            for (int y = cy0; y < cy1; ++y) {
+                int iy = sy + (y - dy0);
+                if (iy > maxSy) iy = maxSy;
+                const unsigned* s = src + iy * stride + sx;
+                unsigned* d = c->fb + y * c->dispW + cx0;
+                int n = cx1 - cx0;
+                int i = 0;
+                for (; i + 4 <= n; i += 4) {
+                    d[i]     = 0xFF000000u | s[i];
+                    d[i + 1] = 0xFF000000u | s[i + 1];
+                    d[i + 2] = 0xFF000000u | s[i + 2];
+                    d[i + 3] = 0xFF000000u | s[i + 3];
+                }
+                for (; i < n; ++i) d[i] = 0xFF000000u | s[i];
+            }
+            return;
+        }
         // Ultra-fast exact 480->320 (3:2) unrolled 4-pixel burst for full-screen menu backgrounds!
         if (sw == 480 && dw == 320 && cx0 == dx0 && cx1 == dx1) {
             int v = (sy << 16) + (cy0 - dy0) * stepY;
@@ -375,6 +413,67 @@ void BLC_DrawSprite(BLCanvas* c, const BLGuiImg* img,
             }
         }
     }
+}
+
+void BLC_DrawSpriteFull(BLCanvas* c, const BLGuiImg* img,
+                        int sx, int sy, int sw, int sh,
+                        int a, bool alphaBlend) {
+    if (!c || !c->fb || !img || !img->argb || c->dispW <= 0 || c->dispH <= 0) return;
+    const int svpX = c->vpX, svpY = c->vpY;
+    const float sscX = c->scaleX, sscY = c->scaleY;
+    const int sdep = c->depth;
+    c->vpX = 0; c->vpY = 0;
+    c->scaleX = 1.0f; c->scaleY = 1.0f;
+    c->depth = 0;
+    BLC_DrawSprite(c, img, 0.0f, 0.0f, (float)c->dispW, (float)c->dispH, sx, sy, sw, sh, 255, 255, 255, a, alphaBlend);
+    c->vpX = svpX; c->vpY = svpY;
+    c->scaleX = sscX; c->scaleY = sscY;
+    c->depth = sdep;
+}
+
+void BLC_DrawSpriteCoverBias(BLCanvas* c, const BLGuiImg* img,
+                             int sx, int sy, int sw, int sh,
+                             int biasX1000, int a, bool alphaBlend) {
+    if (!c || !c->fb || !img || !img->argb || img->w <= 0 || img->h <= 0 || c->dispW <= 0 || c->dispH <= 0) return;
+    if (sw <= 0) sw = img->w - sx;
+    if (sh <= 0) sh = img->h - sy;
+    if (sx < 0) { sw += sx; sx = 0; }
+    if (sy < 0) { sh += sy; sy = 0; }
+    if (sx + sw > img->w) sw = img->w - sx;
+    if (sy + sh > img->h) sh = img->h - sy;
+    if (sw <= 0 || sh <= 0) return;
+    if (biasX1000 < 0) biasX1000 = 0;
+    if (biasX1000 > 1000) biasX1000 = 1000;
+    // Aspect-preserving focal crop to match dispW:dispH (zero distortion, 1:1 sharp on 240x320!)
+    int cw = sw, ch = sh;
+    if (sw * c->dispH > sh * c->dispW) {
+        cw = (sh * c->dispW) / c->dispH;
+        if (cw < 1) cw = 1;
+        sx += ((sw - cw) * biasX1000 + 500) / 1000;
+    } else if (sw * c->dispH < sh * c->dispW) {
+        ch = (sw * c->dispH) / c->dispW;
+        if (ch < 1) ch = 1;
+        sy += (sh - ch) >> 1;
+    }
+    BLC_DrawSpriteFull(c, img, sx, sy, cw, ch, a, alphaBlend);
+}
+
+void BLC_DrawSpriteCover(BLCanvas* c, const BLGuiImg* img,
+                         int sx, int sy, int sw, int sh,
+                         int a, bool alphaBlend) {
+    BLC_DrawSpriteCoverBias(c, img, sx, sy, sw, sh, 500, a, alphaBlend);
+}
+
+void BLC_TextLayoutBox(const BLCanvas* c, int boxW, int boxH, int* outLayW, int* outLayH) {
+    int lw = boxW, lh = boxH;
+    if (c && c->dispW < c->dispH && c->textScaleX > 0.0f && c->textScaleY > 0.0f) {
+        lw = (int)((float)boxW * (c->scaleX / c->textScaleX) + 0.5f);
+        lh = (int)((float)boxH * (c->scaleY / c->textScaleY) + 0.5f);
+        if (lw < 16) lw = 16;
+        if (lh < 12) lh = 12;
+    }
+    if (outLayW) *outLayW = lw;
+    if (outLayH) *outLayH = lh;
 }
 
 // Bake high-quality premultiplied 2D area-box resampled text ONCE on cache miss into display resolution (dw x dh)
@@ -593,8 +692,11 @@ static const BLCTextEntry* get_or_render_text(BLCanvas* c, int fontId, const cha
         if (e.argb && e.stamp < oldestStamp) { oldestStamp = e.stamp; oldest = i; }
     }
 
+    int layW = boxW, layH = boxH;
+    BLC_TextLayoutBox(c, boxW, boxH, &layW, &layH);
+
     int nChunks = 0, ow = 0, oh = 0, tw = 0, th = 0;
-    if (!BLText_Layout(c->fonts, fontId, (const unsigned char*)utf8, boxW, boxH, align, effect,
+    if (!BLText_Layout(c->fonts, fontId, (const unsigned char*)utf8, layW, layH, align, effect,
                        1.0f, 1.0f, 1.0f, 1.0f, gTxtChunks, 512, &nChunks, &ow, &oh, &tw, &th))
         return 0;
     if (ow <= 0 || oh <= 0 || tw <= 0 || th <= 0) return 0;
@@ -606,7 +708,7 @@ static const BLCTextEntry* get_or_render_text(BLCanvas* c, int fontId, const cha
         tmpBuf = (unsigned*)c->allocFn(c->allocUser, (unsigned)tw * (unsigned)th * 4u);
         if (!tmpBuf) return 0;
     }
-    if (!BLText_Render(c->fonts, fontId, (const unsigned char*)utf8, boxW, boxH, align, effect,
+    if (!BLText_Render(c->fonts, fontId, (const unsigned char*)utf8, layW, layH, align, effect,
                        1.0f, 1.0f, 1.0f, 1.0f, strokeColBGR, gTxtChunks, 512,
                        tmpBuf, tw * th, &ow, &oh, &tw, &th)) {
         c->freeFn(c->allocUser, tmpBuf);
@@ -632,10 +734,26 @@ static const BLCTextEntry* get_or_render_text(BLCanvas* c, int fontId, const cha
     }
 
     // Compute exact pre-scaled display-resolution dimensions & allocate compact buffer (+ trailing row spans)
-    int dw = (c->refW > 0) ? ((ow * c->dispW + (c->refW >> 1)) / c->refW) : ow;
-    int dh = (c->refH > 0) ? ((oh * c->dispH + (c->refH >> 1)) / c->refH) : oh;
-    if (dw < 1) dw = 1;
-    if (dh < 1) dh = 1;
+    int dw, dh, refOutW, refOutH;
+    if (c->dispW < c->dispH && c->scaleX > 0.0f && c->scaleY > 0.0f) {
+        dw = (int)((float)ow * c->textScaleX + 0.5f);
+        dh = (int)((float)oh * c->textScaleY + 0.5f);
+        int maxDw = (int)((float)boxW * c->scaleX + 0.5f);
+        int maxDh = (int)((float)boxH * c->scaleY + 0.5f);
+        if (maxDw > 0 && dw > maxDw) dw = maxDw;
+        if (maxDh > 0 && dh > maxDh) dh = maxDh;
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        refOutW = (int)((float)dw / c->scaleX + 0.5f);
+        refOutH = (int)((float)dh / c->scaleY + 0.5f);
+    } else {
+        dw = (c->refW > 0) ? ((ow * c->vpW + (c->refW >> 1)) / c->refW) : ow;
+        dh = (c->refH > 0) ? ((oh * c->vpH + (c->refH >> 1)) / c->refH) : oh;
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        refOutW = ow;
+        refOutH = oh;
+    }
 
     int slot = freeSlot >= 0 ? freeSlot : oldest;
     if (c->tcache[slot].argb) { c->freeFn(c->allocUser, c->tcache[slot].argb); c->tcache[slot].argb = 0; }
@@ -662,8 +780,8 @@ static const BLCTextEntry* get_or_render_text(BLCanvas* c, int fontId, const cha
     c->tcache[slot].align = align;
     c->tcache[slot].effect = effect;
     c->tcache[slot].strokeCol = strokeColBGR;
-    c->tcache[slot].outW = ow;
-    c->tcache[slot].outH = oh;
+    c->tcache[slot].outW = refOutW;
+    c->tcache[slot].outH = refOutH;
     c->tcache[slot].dispW = dw;
     c->tcache[slot].dispH = dh;
     c->tcache[slot].stamp = ++c->textClock;

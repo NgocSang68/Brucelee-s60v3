@@ -14,6 +14,7 @@
 #include <w32std.h>
 #include <coemain.h>
 #include <cdsb.h>
+#include <fbs.h>
 #include <hal.h>
 #include "BruceContainer.h"
 #include "BruceAudio.h"
@@ -215,7 +216,8 @@ static TUint8* ReadAll(RFs& aFs, const TDesC& aName, TInt& aSize, TInt& aErr)
     }
 
 // =====================================================================================
-//  CBruceScreen: DSA + CDirectScreenBitmap (double buffer)
+//  CBruceScreen: DSA + CDirectScreenBitmap (fast DMA) with automatic CFbsBitmap + BitBlt
+//  fallback for Symbian Anna/Belle (Nokia E6-00) or devices where DSB fails/aborts.
 // =====================================================================================
 NONSHARABLE_CLASS(CBruceScreen) : public CBase, public MDirectScreenAccess
     {
@@ -224,28 +226,41 @@ public:
     ~CBruceScreen();
     TUint8* BeginUpdate(TInt& aMode, TInt& aPitch);
     void EndUpdate();
-    TBool Aborted() const { return iAborted; }
+    TBool Aborted() const { return iAborted && !iUseFallback; }
+    TBool UsingFallback() const { return iUseFallback; }
+    CFbsBitmap* FallbackBitmap() const { return iUseFallback ? iFallbackBmp : NULL; }
     void EnsureStarted();
+    void Resize(const TRect& aRect);
+    void SwitchToFallback();
     void Restart(RDirectScreenAccess::TTerminationReasons aReason);
     void AbortNow(RDirectScreenAccess::TTerminationReasons aReason);
 private:
-    CBruceScreen(const TRect& aRect) : iDsa(NULL), iDsb(NULL), iRect(aRect), iAborted(ETrue), iUpdatePending(EFalse), iFlags(CDirectScreenBitmap::ENone) {}
+    CBruceScreen(RWindow& aWindow, const TRect& aRect)
+        : iWindow(aWindow), iDsa(NULL), iDsb(NULL), iFallbackBmp(NULL), iRect(aRect),
+          iAborted(ETrue), iUpdatePending(EFalse), iUseFallback(EFalse), iHeapLocked(EFalse),
+          iDsbFailCount(0), iFlags(CDirectScreenBitmap::ENone) {}
     void ConstructL(RWindow& aWindow);
     void CreateBitmap();
+    void EnsureFallbackBmp();
     void WaitPending();
 private:
+    RWindow&             iWindow;
     CDirectScreenAccess* iDsa;
     CDirectScreenBitmap* iDsb;
+    CFbsBitmap*          iFallbackBmp;
     TRect                iRect;
     TBool                iAborted;
     TBool                iUpdatePending;
+    TBool                iUseFallback;
+    TBool                iHeapLocked;
+    TInt                 iDsbFailCount;
     CDirectScreenBitmap::TSettingsFlags iFlags;
     TRequestStatus       iStatus;
     };
 
 CBruceScreen* CBruceScreen::NewL(RWindow& aWindow, const TRect& aRect)
     {
-    CBruceScreen* self = new (ELeave) CBruceScreen(aRect);
+    CBruceScreen* self = new (ELeave) CBruceScreen(aWindow, aRect);
     CleanupStack::PushL(self);
     self->ConstructL(aWindow);
     CleanupStack::Pop(self);
@@ -256,12 +271,27 @@ void CBruceScreen::ConstructL(RWindow& aWindow)
     {
     iStatus = KErrNone;
     iUpdatePending = EFalse;
-    iDsa = CDirectScreenAccess::NewL(CCoeEnv::Static()->WsSession(), *(CCoeEnv::Static()->ScreenDevice()),
-                                     aWindow, *this);
-    TInt err = KErrNone;
-    TRAP(err, iDsa->StartL());
-    if (!err) iAborted = EFalse;
-    CreateBitmap();
+    iUseFallback = EFalse;
+    iHeapLocked = EFalse;
+    iDsbFailCount = 0;
+    TRAPD(dsaErr,
+        iDsa = CDirectScreenAccess::NewL(CCoeEnv::Static()->WsSession(), *(CCoeEnv::Static()->ScreenDevice()),
+                                         aWindow, *this));
+    if (dsaErr == KErrNone && iDsa)
+        {
+        TInt err = KErrNone;
+        TRAP(err, iDsa->StartL());
+        if (!err) iAborted = EFalse;
+        CreateBitmap();
+        if (!iDsb || iAborted)
+            {
+            SwitchToFallback();
+            }
+        }
+    else
+        {
+        SwitchToFallback();
+        }
     }
 
 void CBruceScreen::CreateBitmap()
@@ -281,6 +311,57 @@ void CBruceScreen::CreateBitmap()
         }
     }
 
+void CBruceScreen::EnsureFallbackBmp()
+    {
+    const TSize want = iRect.Size();
+    if (want.iWidth <= 0 || want.iHeight <= 0) return;
+    if (iFallbackBmp && iFallbackBmp->SizeInPixels() == want) return;
+    if (iHeapLocked && iFallbackBmp) { iFallbackBmp->UnlockHeap(); iHeapLocked = EFalse; }
+    delete iFallbackBmp;
+    iFallbackBmp = NULL;
+    CFbsBitmap* bmp = new CFbsBitmap;
+    if (!bmp) return;
+    TInt err = bmp->Create(want, EColor16MU);
+    if (err != KErrNone) err = bmp->Create(want, EColor64K);
+    if (err != KErrNone) { delete bmp; return; }
+    iFallbackBmp = bmp;
+    }
+
+void CBruceScreen::SwitchToFallback()
+    {
+    WaitPending();
+    if (iDsb) { iDsb->Close(); delete iDsb; iDsb = NULL; }
+    if (iDsa) { iDsa->Cancel(); }
+    iAborted = ETrue;
+    iUseFallback = ETrue;
+    EnsureFallbackBmp();
+    }
+
+void CBruceScreen::Resize(const TRect& aRect)
+    {
+    if (aRect.Width() <= 0 || aRect.Height() <= 0) return;
+    iRect = aRect;
+    if (iUseFallback)
+        {
+        EnsureFallbackBmp();
+        return;
+        }
+    WaitPending();
+    if (iDsb) { iDsb->Close(); delete iDsb; iDsb = NULL; }
+    if (iDsa)
+        {
+        iDsa->Cancel();
+        TInt err = KErrNone;
+        TRAP(err, iDsa->StartL());
+        if (err == KErrNone)
+            {
+            CreateBitmap();
+            if (iDsb) { iAborted = EFalse; return; }
+            }
+        }
+    SwitchToFallback();
+    }
+
 void CBruceScreen::WaitPending()
     {
     // CRITICAL SYMBIAN FIX: ALWAYS consume the thread request semaphore signal for every EndUpdate(),
@@ -296,6 +377,8 @@ void CBruceScreen::WaitPending()
 CBruceScreen::~CBruceScreen()
     {
     WaitPending();
+    if (iHeapLocked && iFallbackBmp) { iFallbackBmp->UnlockHeap(); iHeapLocked = EFalse; }
+    delete iFallbackBmp;
     if (iDsb) iDsb->Close();
     delete iDsb;
     if (iDsa) iDsa->Cancel();
@@ -304,17 +387,72 @@ CBruceScreen::~CBruceScreen()
 
 TUint8* CBruceScreen::BeginUpdate(TInt& aMode, TInt& aPitch)
     {
-    if (iAborted || !iDsb) return NULL;
-    WaitPending();
-    TAcceleratedBitmapInfo info;
-    iDsb->BeginUpdate(info);
-    aMode = (TInt)info.iDisplayMode;
-    aPitch = info.iLinePitch;
-    return (TUint8*)info.iAddress;
+    if (!iUseFallback)
+        {
+        if (!iAborted && iDsb)
+            {
+            WaitPending();
+            TAcceleratedBitmapInfo info;
+            Mem::FillZ(&info, sizeof(info));
+            iDsb->BeginUpdate(info);
+            const TInt dm = (TInt)info.iDisplayMode;
+            const TBool validMode = (dm == EColor16MU || dm == EColor16MA || dm == EColor16MAP || dm == EColor64K);
+            if (info.iAddress && info.iLinePitch > 0 && validMode)
+                {
+                iDsbFailCount = 0;
+                aMode = dm;
+                aPitch = info.iLinePitch;
+                return (TUint8*)info.iAddress;
+                }
+            // DSB returned NULL/invalid surface (e.g. Symbian Anna/Belle compositor) -> switch cleanly to CFbsBitmap!
+            SwitchToFallback();
+            }
+        else
+            {
+            ++iDsbFailCount;
+            if (iDsbFailCount >= 4)
+                {
+                SwitchToFallback();
+                }
+            else
+                {
+                return NULL;
+                }
+            }
+        }
+    if (iUseFallback)
+        {
+        EnsureFallbackBmp();
+        if (!iFallbackBmp) return NULL;
+        iFallbackBmp->LockHeap();
+        iHeapLocked = ETrue;
+        const TDisplayMode dm = iFallbackBmp->DisplayMode();
+        aMode = (TInt)dm;
+        aPitch = CFbsBitmap::ScanLineLength(iRect.Width(), dm);
+        return (TUint8*)iFallbackBmp->DataAddress();
+        }
+    return NULL;
     }
 
 void CBruceScreen::EndUpdate()
     {
+    if (iUseFallback)
+        {
+        if (iHeapLocked && iFallbackBmp) { iFallbackBmp->UnlockHeap(); iHeapLocked = EFalse; }
+        CCoeEnv* env = CCoeEnv::Static();
+        if (env && iFallbackBmp)
+            {
+            CWindowGc& gc = env->SystemGc();
+            iWindow.Invalidate(iRect);
+            iWindow.BeginRedraw(iRect);
+            gc.Activate(iWindow);
+            gc.BitBlt(TPoint(0, 0), iFallbackBmp);
+            gc.Deactivate();
+            iWindow.EndRedraw();
+            env->WsSession().Flush();
+            }
+        return;
+        }
     if (!iDsb) return;
     iUpdatePending = ETrue;
     iDsb->EndUpdate(iStatus);
@@ -322,17 +460,24 @@ void CBruceScreen::EndUpdate()
 
 void CBruceScreen::EnsureStarted()
     {
-    if (!iDsa) return;
+    if (iUseFallback)
+        {
+        EnsureFallbackBmp();
+        return;
+        }
+    if (!iDsa) { SwitchToFallback(); return; }
     if (!iAborted && iDsb) return;
     TInt err = KErrNone;
     TRAP(err, iDsa->StartL());
-    if (err) return;
+    if (err) { SwitchToFallback(); return; }
     if (!iDsb) CreateBitmap();
     if (iDsb) iAborted = EFalse;
+    else SwitchToFallback();
     }
 
 void CBruceScreen::Restart(RDirectScreenAccess::TTerminationReasons aReason)
     {
+    if (iUseFallback) return;
     if (aReason == RDirectScreenAccess::ETerminateCancel) { iAborted = ETrue; return; }
     TInt err = KErrNone;
     TRAP(err, iDsa->StartL());
@@ -343,6 +488,7 @@ void CBruceScreen::Restart(RDirectScreenAccess::TTerminationReasons aReason)
 
 void CBruceScreen::AbortNow(RDirectScreenAccess::TTerminationReasons /*aReason*/)
     {
+    if (iUseFallback) return;
     iAborted = ETrue;
     WaitPending();
     if (iDsb) { iDsb->Close(); delete iDsb; iDsb = NULL; }
@@ -360,13 +506,105 @@ CBruceContainer* CBruceContainer::NewL(const TRect& aRect)
     return self;
     }
 
+void CBruceContainer::ConfigureScreen(const TRect& aRect)
+    {
+    TInt dw = aRect.Width(), dh = aRect.Height();
+    if (dw <= 0 || dh <= 0) { dw = 320; dh = 240; }
+    iDispW = dw;
+    iDispH = dh;
+    if (dw == 320 && dh == 240)
+        {
+        iRenderW = 320; iRenderH = 240; iBlitMode = EBlit1to1;
+        }
+    else if (dw == 240 && dh == 320)
+        {
+        iRenderW = 240; iRenderH = 320; iBlitMode = EBlit1to1;
+        }
+    else if (dw == 640 && dh == 480)
+        {
+        iRenderW = 320; iRenderH = 240; iBlitMode = EBlit2x;
+        }
+    else if (dw == 480 && dh == 640)
+        {
+        iRenderW = 240; iRenderH = 320; iBlitMode = EBlit2x;
+        }
+    else if (dw < dh)
+        {
+        iRenderW = 240; iRenderH = 320; iBlitMode = EBlitLut;
+        }
+    else
+        {
+        iRenderW = 320; iRenderH = 240; iBlitMode = EBlitLut;
+        }
+
+    User::Free(iBlitXMap); iBlitXMap = NULL;
+    User::Free(iBlitYMap); iBlitYMap = NULL;
+    if (iBlitMode == EBlitLut)
+        {
+        iBlitXMap = (TUint16*)User::Alloc(iDispW * (TInt)sizeof(TUint16));
+        iBlitYMap = (TUint16*)User::Alloc(iDispH * (TInt)sizeof(TUint16));
+        if (iBlitXMap)
+            {
+            for (TInt x = 0; x < iDispW; ++x)
+                {
+                TInt sx = (x * iRenderW) / iDispW;
+                if (sx >= iRenderW) sx = iRenderW - 1;
+                iBlitXMap[x] = (TUint16)sx;
+                }
+            }
+        if (iBlitYMap)
+            {
+            for (TInt y = 0; y < iDispH; ++y)
+                {
+                TInt sy = (y * iRenderH) / iDispH;
+                if (sy >= iRenderH) sy = iRenderH - 1;
+                iBlitYMap[y] = (TUint16)sy;
+                }
+            }
+        }
+    iCtx.w = iRenderW;
+    iCtx.h = iRenderH;
+    }
+
+void CBruceContainer::HandleScreenResize(const TRect& aRect)
+    {
+    if (aRect.Width() <= 0 || aRect.Height() <= 0) return;
+    if (aRect.Width() == iDispW && aRect.Height() == iDispH) return;
+    const TInt oldRW = iRenderW, oldRH = iRenderH;
+    SetRect(aRect);
+    ConfigureScreen(aRect);
+    if (iScreen) iScreen->Resize(TRect(TPoint(0, 0), aRect.Size()));
+    if (iRenderW != oldRW || iRenderH != oldRH)
+        {
+        BLC_FlushTextCache(&iCanvas);
+        if (iCanvas.fonts)
+            {
+            BLC_Init(&iCanvas, (unsigned*)iFb, iRenderW, iRenderH, 480, 320, &iFontBank, AppAlloc, AppFree, this);
+            }
+        iBgValid = EFalse;
+        iStable = 0;
+        iModeHudKey[0] = 0;
+        iModeHudLang = -1;
+        for (TInt i = 0; i < 3; ++i) iHudDynId[i] = -1;
+        if (iHudCount > 0) RebuildHudPack();
+        }
+    }
+
 void CBruceContainer::ConstructL(const TRect& aRect)
     {
     CreateWindowL();
     Window().SetRequiredDisplayMode(EColor16MU);
     SetRect(aRect);
 
-    const TInt pix = 320 * 240;
+    iDispW = 320; iDispH = 240;
+    iRenderW = 320; iRenderH = 240;
+    iBlitMode = EBlit1to1;
+    iBlitXMap = NULL;
+    iBlitYMap = NULL;
+    Mem::FillZ(&iCtx, sizeof(iCtx));
+    ConfigureScreen(aRect);
+
+    const TInt pix = 320 * 240; // Always 76,800 pixels for both 320x240 landscape and 240x320 portrait!
     iFb      = (TUint32*)User::AllocL(pix * 4);
     iZb      = (TUint16*)User::AllocL(pix * 2);
     iBgFb    = NULL; // allocated on-demand in StartFightMatch(), freed in AbortFightMatch()
@@ -374,11 +612,10 @@ void CBruceContainer::ConstructL(const TRect& aRect)
     iPauseFb = NULL; // allocated on-demand only while fight is paused
     Mem::FillZ(iFb, pix * 4);
 
-    Mem::FillZ(&iCtx, sizeof(iCtx));
     iCtx.fb = iFb;
     iCtx.zb = iZb;
-    iCtx.w = 320;
-    iCtx.h = 240;
+    iCtx.w = iRenderW;
+    iCtx.h = iRenderH;
     iGfxLevel = 1;
     iArenaMaxTex = 512;
     iLoadedArenaMaxTex = 0;
@@ -465,6 +702,8 @@ void CBruceContainer::ConstructL(const TRect& aRect)
     Mem::FillZ(iHudSpan1, sizeof(iHudSpan1));
     iHudPack = NULL;
     for (TInt i = 0; i < 10; ++i) iHudPackOff[i] = -1;
+    for (TInt i = 0; i < 9; ++i) { iHudDrawX[i] = 0; iHudDrawW[i] = 0; iHudScaled32Off[i] = -1; }
+    iHudScaled32 = NULL;
     iHudDynPack = NULL;
     for (TInt i = 0; i < 3; ++i) iHudDynId[i] = -1;
     iModeHudPack = NULL;
@@ -591,11 +830,14 @@ CBruceContainer::~CBruceContainer()
     User::Free(iCamMap);
     User::Free(iHud);
     User::Free(iHudPack);
+    User::Free(iHudScaled32);
     User::Free(iHudDynPack);
     User::Free(iModeHudPack);
     User::Free(iGTextData);
     delete iAudio;
 
+    User::Free(iBlitXMap);
+    User::Free(iBlitYMap);
     User::Free(iFb);
     User::Free(iZb);
     User::Free(iBgFb);
@@ -660,27 +902,40 @@ void CBruceContainer::DrawVolumeOsd()
     {
     if (iFrameIs16) Expand16To32();
     BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-    BLC_DrawRect(&iCanvas, 128, 8, 224, 28, 0, 0, 0, 210);
-    BLC_DrawRect(&iCanvas, 128, 8, 224, 2, 255, 220, 0, 255);
-    BLC_DrawRect(&iCanvas, 128, 34, 224, 2, 255, 220, 0, 255);
-    BLC_DrawRect(&iCanvas, 128, 8, 2, 28, 255, 220, 0, 255);
-    BLC_DrawRect(&iCanvas, 350, 8, 2, 28, 255, 220, 0, 255);
-    BLC_DrawTextBox(&iCanvas, 0, "VOL", 134, 12, 40, 20, BLTXT_LEFT, BLTXT_SHADOW, 0, 255, 230, 60, 255, 0, 0);
+    const TBool isPort = (iRenderW < iRenderH);
+    const float oy = 8.0f;
+    const float ox = isPort ? 74.0f : 128.0f;
+    const float ow = isPort ? 332.0f : 224.0f;
+    BLC_DrawRect(&iCanvas, ox, oy, ow, 28, 0, 0, 0, 210);
+    BLC_DrawRect(&iCanvas, ox, oy, ow, isPort ? 1.0f : 2.0f, 255, 220, 0, 255);
+    BLC_DrawRect(&iCanvas, ox, oy + (isPort ? 27.0f : 26.0f), ow, isPort ? 1.0f : 2.0f, 255, 220, 0, 255);
+    BLC_DrawRect(&iCanvas, ox, oy, 2, 28, 255, 220, 0, 255);
+    BLC_DrawRect(&iCanvas, ox + ow - 2.0f, oy, 2, 28, 255, 220, 0, 255);
+    BLC_DrawTextBox(&iCanvas, 0, "VOL", ox + 6.0f, oy + 6.0f, isPort ? 64 : 40, 20, BLTXT_LEFT, BLTXT_SHADOW, 0, 255, 230, 60, 255, 0, 0);
+    const float bx0 = isPort ? (ox + 78.0f) : 176.0f;
+    const float bst = isPort ? 17.0f : 12.0f;
+    const float bw  = isPort ? 13.0f : 9.0f;
     for (TInt i = 0; i < 10; ++i)
         {
         TBool on = (i < iHwVolStep);
-        BLC_DrawRect(&iCanvas, 176.0f + (float)i * 12.0f, 15.0f, 9.0f, 14.0f,
+        BLC_DrawRect(&iCanvas, bx0 + (float)i * bst, oy + 7.0f, bw, 14.0f,
                      on ? 120 : 60, on ? 255 : 60, on ? 90 : 60, on ? 255 : 180);
         }
     char vb[16];
     if (iHwVolStep <= 0) PutStr(vb, "MUTE");
     else PutStr(PutNum(vb, iHwVolStep * 10), "%");
-    BLC_DrawTextBox(&iCanvas, 0, vb, 298, 12, 48, 20, BLTXT_RIGHT, BLTXT_SHADOW, 0, 255, 255, 255, 255, 0, 0);
+    BLC_DrawTextBox(&iCanvas, 0, vb, isPort ? (ox + ow - 80.0f) : 298.0f, oy + 6.0f, isPort ? 74 : 48, 20,
+                    BLTXT_RIGHT, BLTXT_SHADOW, 0, 255, 255, 255, 255, 0, 0);
     }
 
 void CBruceContainer::Draw(const TRect& aRect) const
     {
     CWindowGc& gc = SystemGc();
+    if (iState == ERun && iScreen && iScreen->FallbackBitmap())
+        {
+        gc.BitBlt(TPoint(0, 0), iScreen->FallbackBitmap());
+        return;
+        }
     gc.SetBrushColor(KRgbBlack);
     gc.SetBrushStyle(CGraphicsContext::ESolidBrush);
     gc.Clear(aRect);
@@ -947,7 +1202,7 @@ TInt CBruceContainer::LoadGuiResources()
         }
     if (iAudio) iAudio->LoadBank();
 
-    BLC_Init(&iCanvas, (unsigned*)iFb, 320, 240, 480, 320, &iFontBank, AppAlloc, AppFree, this);
+    BLC_Init(&iCanvas, (unsigned*)iFb, iRenderW, iRenderH, 480, 320, &iFontBank, AppAlloc, AppFree, this);
 
     TUint8 savedRaw[sizeof(BLProfile)];
     TInt savedLen = LoadProfileRaw(savedRaw, (TInt)sizeof(savedRaw));
@@ -1104,46 +1359,7 @@ TInt CBruceContainer::LoadFightTables()
                 iHud0Span1[y] = (TInt16)x1;
                 }
             }
-        // Pre-pack hud[0..8] into single-word (a5<<16)|rgb565 + per-row non-zero spans (1 LDR/px -> 2x faster DrawHud16!)
-        User::Free(iHudPack); iHudPack = NULL;
-        for (TInt i = 0; i < 10; ++i) iHudPackOff[i] = -1;
-        TInt packN = (iHudCount < 9) ? iHudCount : 9;
-        TInt totPx = 0;
-        for (TInt i = 0; i < packN; ++i) totPx += iHudTab[i].w * iHudTab[i].h;
-        if (totPx > 0)
-            {
-            iHudPack = (TUint32*)User::Alloc(totPx * 4);
-            if (iHudPack)
-                {
-                TInt off = 0;
-                for (TInt i = 0; i < packN; ++i)
-                    {
-                    iHudPackOff[i] = off;
-                    const THudEntry& he = iHudTab[i];
-                    for (TInt y = 0; y < he.h; ++y)
-                        {
-                        const TUint32* row = he.px + y * he.w;
-                        TUint32* dst = iHudPack + off + y * he.w;
-                        TInt x0 = he.w, x1 = 0;
-                        for (TInt x = 0; x < he.w; ++x)
-                            {
-                            TUint32 c = row[x];
-                            TUint32 a5 = c >> 27;
-                            if (a5)
-                                {
-                                TUint32 c565 = ((c >> 8) & 0xF800u) | ((c >> 5) & 0x07E0u) | ((c >> 3) & 0x001Fu);
-                                dst[x] = (a5 << 16) | c565;
-                                if (x < x0) x0 = x;
-                                x1 = x + 1;
-                                }
-                            else dst[x] = 0u;
-                            }
-                        if (y < 64) { iHudSpan0[i][y] = (TInt16)x0; iHudSpan1[i][y] = (TInt16)x1; }
-                        }
-                    off += he.w * he.h;
-                    }
-                }
-            }
+        RebuildHudPack();
         // Allocate 3 dynamic single-word packed HUD slots (P1 nameplate, P2 nameplate, clock -> ~30 KB, 1 LDR/px!)
         User::Free(iHudDynPack); iHudDynPack = NULL;
         for (TInt i = 0; i < 3; ++i) iHudDynId[i] = -1;
@@ -1193,6 +1409,110 @@ TInt CBruceContainer::LoadFightTables()
     BF_Init(&iBF, 0, &hk); // Authentic Android 2-button Profile 0 (Punch='5' BP_A, Kick='0' BP_B; Hold Down+5/0 = Low)
     iFightOk = ETrue;
     return KErrNone;
+    }
+
+void CBruceContainer::RebuildHudPack()
+    {
+    User::Free(iHudPack);     iHudPack = NULL;
+    User::Free(iHudScaled32); iHudScaled32 = NULL;
+    for (TInt i = 0; i < 10; ++i) iHudPackOff[i] = -1;
+    for (TInt i = 0; i < 9; ++i) { iHudDrawX[i] = 0; iHudDrawW[i] = 0; iHudScaled32Off[i] = -1; }
+    if (iHudCount <= 0) return;
+
+    const TBool isPortrait = (iRenderW < 320);
+    TInt packN = (iHudCount < 9) ? iHudCount : 9;
+    TInt totPx = 0, tot32Px = 0;
+    for (TInt i = 0; i < packN; ++i)
+        {
+        if (isPortrait && i < 7)
+            {
+            iHudDrawX[i] = (iHudTab[i].x * iRenderW + 160) / 320;
+            iHudDrawW[i] = (iHudTab[i].w * iRenderW + 160) / 320;
+            if (iHudDrawW[i] < 1) iHudDrawW[i] = 1;
+            tot32Px += iHudDrawW[i] * iHudTab[i].h;
+            }
+        else
+            {
+            iHudDrawX[i] = iHudTab[i].x;
+            iHudDrawW[i] = iHudTab[i].w;
+            }
+        totPx += iHudDrawW[i] * iHudTab[i].h;
+        }
+    if (totPx <= 0) return;
+    iHudPack = (TUint32*)User::Alloc(totPx * 4);
+    if (isPortrait && tot32Px > 0) iHudScaled32 = (TUint32*)User::Alloc(tot32Px * 4);
+    if (!iHudPack) return;
+
+    TInt off = 0, off32 = 0;
+    for (TInt i = 0; i < packN; ++i)
+        {
+        iHudPackOff[i] = off;
+        const THudEntry& he = iHudTab[i];
+        const TInt dw = iHudDrawW[i];
+        const TBool doScale = (isPortrait && i < 7 && dw != he.w && he.w > 0);
+        if (doScale && iHudScaled32) iHudScaled32Off[i] = off32;
+        for (TInt y = 0; y < he.h; ++y)
+            {
+            const TUint32* row = he.px + y * he.w;
+            TUint32* dst = iHudPack + off + y * dw;
+            TUint32* dst32 = (doScale && iHudScaled32) ? (iHudScaled32 + off32 + y * dw) : NULL;
+            TInt x0 = dw, x1 = 0;
+            for (TInt x = 0; x < dw; ++x)
+                {
+                TUint32 c;
+                if (!doScale)
+                    {
+                    c = row[x];
+                    }
+                else
+                    {
+                    TInt u = (x * he.w << 8) / dw;
+                    TInt ix0 = u >> 8;
+                    if (ix0 >= he.w) ix0 = he.w - 1;
+                    TInt ix1 = (ix0 + 1 < he.w) ? (ix0 + 1) : ix0;
+                    TInt fx = u & 255, ifx = 256 - fx;
+                    TUint32 p0 = row[ix0], p1 = row[ix1];
+                    TInt a0 = (TInt)(p0 >> 24), a1 = (TInt)(p1 >> 24);
+                    TInt sa = (a0 * ifx + a1 * fx + 128) >> 8;
+                    if (sa <= 0)
+                        {
+                        c = 0u;
+                        }
+                    else
+                        {
+                        TInt w0 = a0 * ifx, w1 = a1 * fx, ws = w0 + w1;
+                        if (ws <= 0) c = 0u;
+                        else
+                            {
+                            TInt sr = ((TInt)((p0 >> 16) & 255u) * w0 + (TInt)((p1 >> 16) & 255u) * w1 + (ws >> 1)) / ws;
+                            TInt sg = ((TInt)((p0 >> 8) & 255u)  * w0 + (TInt)((p1 >> 8) & 255u)  * w1 + (ws >> 1)) / ws;
+                            TInt sb = ((TInt)(p0 & 255u)         * w0 + (TInt)(p1 & 255u)         * w1 + (ws >> 1)) / ws;
+                            if (sa > 255) sa = 255; if (sr > 255) sr = 255; if (sg > 255) sg = 255; if (sb > 255) sb = 255;
+                            c = ((TUint32)sa << 24) | ((TUint32)sr << 16) | ((TUint32)sg << 8) | (TUint32)sb;
+                            }
+                        }
+                    }
+                if (dst32) dst32[x] = c;
+                TUint32 a5 = c >> 27;
+                if (a5)
+                    {
+                    TUint32 c565 = ((c >> 8) & 0xF800u) | ((c >> 5) & 0x07E0u) | ((c >> 3) & 0x001Fu);
+                    dst[x] = (a5 << 16) | c565;
+                    if (x < x0) x0 = x;
+                    x1 = x + 1;
+                    }
+                else dst[x] = 0u;
+                }
+            if (y < 64)
+                {
+                iHudSpan0[i][y] = (TInt16)x0;
+                iHudSpan1[i][y] = (TInt16)x1;
+                if (i == 0) { iHud0Span0[y] = (TInt16)x0; iHud0Span1[y] = (TInt16)x1; }
+                }
+            }
+        off += dw * he.h;
+        if (doScale && iHudScaled32) off32 += dw * he.h;
+        }
     }
 
 TInt CBruceContainer::EnsureFightCoreLoaded()
@@ -1846,17 +2166,20 @@ void CBruceContainer::RenderStyle3d(const char* aAnimName, TInt aDtMs)
     iFrameIs16 = EFalse;
     const char* want = (aAnimName && aAnimName[0]) ? aAnimName : "idle2";
 
-    // 1. Draw authentic Style Editor dojo background into framebuffer & clear depth buffer
+    // 1. Draw authentic Style Editor dojo background (valid artwork is 480x320 inside 512x512 texture!) & clear depth buffer
     BLGuiImg bgImg;
     if (BLGT_Get(&iGuiTex, "bl_gui_styleeditor", &bgImg))
         {
-        BLC_DrawSprite(&iCanvas, &bgImg, 0, 0, 480, 320, 0, 0, bgImg.w, bgImg.h, 255, 255, 255, 255, false);
+        const TInt srcW = (bgImg.w >= 480) ? 480 : bgImg.w;
+        const TInt srcH = (bgImg.h >= 320) ? 320 : bgImg.h;
+        if (iRenderW < iRenderH) BLC_DrawSpriteCover(&iCanvas, &bgImg, 0, 0, srcW, srcH, 255, false);
+        else                     BLC_DrawSprite(&iCanvas, &bgImg, 0, 0, 480, 320, 0, 0, srcW, srcH, 255, 255, 255, 255, false);
         }
     else
         {
-        Mem::FillZ(iFb, 320 * 240 * 4);
+        Mem::FillZ(iFb, iRenderW * iRenderH * 4);
         }
-    Mem::FillZ(iZb, 320 * 240 * 2);
+    Mem::FillZ(iZb, iRenderW * iRenderH * 2);
     // CRITICAL: Invalidate per-frame bl4 skin cache (g_swCache) and disable fight floor clamp!
     // Without BL4_BeginFrame(), Bruce's skinned body stays frozen on frame 0 while rigid hair (part 1) animates solo!
     BL4_BeginFrame(&iCtx);
@@ -1905,12 +2228,40 @@ void CBruceContainer::RenderStyle3d(const char* aAnimName, TInt aDtMs)
         }
     MakePose(0);
 
-    // 4. Exact CStyleEditor::Update camera (L170333): eye=(-225,-100,75), tgt=(0,-100,75), focal=231
+    // 4. Exact CStyleEditor::Update camera (L170333) on landscape; portrait auto-frames Bruce cleanly above move box / centered!
     TInt eye[3] = { -225 * 65536, -100 * 65536, 75 * 65536 };
     TInt tgt[3] = { 0, -100 * 65536, 75 * 65536 };
-    BL4_CamLookAt(&iCtx.cam, eye, tgt, 231);
-    iCtx.cam.cx = 160 << 16;
-    iCtx.cam.cy = 120 << 16;
+    TInt camCyPx = iRenderH >> 1;
+    const TInt styleFoc = (iRenderW == 320) ? 231 : ((231 * iRenderW + 160) / 320);
+    if (iRenderW < iRenderH)
+        {
+        if (iApp.screen == BLSCR_STYLE_PICK)
+            {
+            if (iApp.stylePreviewFull)
+                {
+                eye[0] = -245 * 65536; eye[1] = 0; eye[2] = 82 * 65536;
+                tgt[0] = 0;            tgt[1] = 0; tgt[2] = 82 * 65536;
+                camCyPx = 152;
+                }
+            else
+                {
+                // Frame full-body Bruce centered cleanly in the upper dojo space (y=24..138) above the y=142 move box
+                eye[0] = -280 * 65536; eye[1] = 0; eye[2] = 82 * 65536;
+                tgt[0] = 0;            tgt[1] = 0; tgt[2] = 82 * 65536;
+                camCyPx = 88;
+                }
+            }
+        else
+            {
+            // BLSCR_STYLE_EDITOR / BLSCR_STYLE_SUBCAT: stand clearly on left side of dojo next to right-aligned menu
+            eye[0] = -235 * 65536; eye[1] = -72 * 65536; eye[2] = 82 * 65536;
+            tgt[0] = 0;            tgt[1] = -72 * 65536; tgt[2] = 82 * 65536;
+            camCyPx = 150;
+            }
+        }
+    BL4_CamLookAt(&iCtx.cam, eye, tgt, styleFoc);
+    iCtx.cam.cx = (iRenderW >> 1) << 16;
+    iCtx.cam.cy = camCyPx << 16;
 
     // Studio warm-dojo lighting for full Q1 normal-mapped + specular shader
     iCtx.light.dir[0] = -37837; iCtx.light.dir[1] = -37837; iCtx.light.dir[2] = 37837;
@@ -2044,8 +2395,9 @@ void CBruceContainer::DrawTrainingBanner()
 
     if (iFrameIs16) Expand16To32();
     BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-    BLC_DrawRect(&iCanvas, 0, 252, 480, 68, 0, 0, 0, 185);
-    BLC_DrawRect(&iCanvas, 0, 252, 480, 2, iTrainStepDone ? 80 : 255, 255, iTrainStepDone ? 80 : 0, 255);
+    const float by = (iRenderW < iRenderH) ? 248.0f : 252.0f;
+    BLC_DrawRect(&iCanvas, 0, by, 480, 72, 0, 0, 0, 185);
+    BLC_DrawRect(&iCanvas, 0, by, 480, 2, iTrainStepDone ? 80 : 255, 255, iTrainStepDone ? 80 : 0, 255);
 
     char hdr[160];
     char* o = PutStr(hdr, "(");
@@ -2056,26 +2408,26 @@ void CBruceContainer::DrawTrainingBanner()
     const char* title = BLLang_Get(&iLang, st.titleKey);
     PutStr(o, title ? title : st.titleKey);
 
-    BLC_DrawTextBox(&iCanvas, 0, hdr, 14, 256, 452, 24, BLTXT_CENTER, BLTXT_SHADOW, 0,
+    BLC_DrawTextBox(&iCanvas, 0, hdr, 14, by + 4.0f, 452, 24, BLTXT_CENTER, BLTXT_SHADOW, 0,
                     iTrainStepDone ? 100 : 255, 255, iTrainStepDone ? 100 : 0, 255, 0, 0);
 
     if (iTrainStepDone)
         {
         const char* ok = BLLang_Get(&iLang, "great");
-        BLC_DrawTextBox(&iCanvas, 0, ok ? ok : "GREAT!", 14, 282, 452, 34, BLTXT_CENTER, BLTXT_SHADOW, 0,
+        BLC_DrawTextBox(&iCanvas, 0, ok ? ok : "GREAT!", 14, by + 30.0f, 452, 34, BLTXT_CENTER, BLTXT_SHADOW, 0,
                         110, 255, 110, 255, 0, 0);
         }
     else if (st.seqIcons[0])
         {
         const char* holdStr = st.hasHold ? BLLang_Get(&iLang, "hold") : NULL;
         BLApp_DrawKeySeq(&iCanvas, &iApp.prof, st.seqIcons, st.hasHold, 0,
-                         holdStr ? holdStr : "HOLD", 14.0f, 282.0f, 452.0f, 34.0f, BLTXT_CENTER);
+                         holdStr ? holdStr : "HOLD", 14.0f, by + 30.0f, 452.0f, 34.0f, BLTXT_CENTER);
         }
     else
         {
         char keyHint[96];
         ExpandHintTokens(iApp.prof, iLang, st.inputHint, keyHint, (TInt)sizeof(keyHint));
-        BLC_DrawTextBox(&iCanvas, 0, keyHint, 14, 282, 452, 34, BLTXT_CENTER, BLTXT_SHADOW, 0,
+        BLC_DrawTextBox(&iCanvas, 0, keyHint, 14, by + 30.0f, 452, 34, BLTXT_CENTER, BLTXT_SHADOW, 0,
                         255, 255, 255, 255, 0, 0);
         }
     }
@@ -2568,7 +2920,7 @@ void CBruceContainer::DrawDevMenu()
     const char* sOn   = (lg == BLLANG_VI) ? "B\xE1\xBA\xACT" : (lg == BLLANG_ID ? "AKTIF" : "ON");
     const char* sOff  = (lg == BLLANG_VI) ? "T\xE1\xBA\xAET" : (lg == BLLANG_ID ? "MATI"  : "OFF");
     const char* sLock = (lg == BLLANG_VI) ? "\xC4\x90\xC3\x83 KH\xC3\x93" "A [T/P:Reset]" : (lg == BLLANG_ID ? "TERKUNCI [K/K:Reset]" : "LOCKED [L/R:Reset]");
-    const char* sTitle  = (lg == BLLANG_VI) ? "MENU DEV (v0.51.0)" : (lg == BLLANG_ID ? "MENU DEV (v0.51.0)" : "DEV MENU (v0.51.0)");
+    const char* sTitle  = (lg == BLLANG_VI) ? "MENU DEV (v0.52.0)" : (lg == BLLANG_ID ? "MENU DEV (v0.52.0)" : "DEV MENU (v0.52.0)");
     const char* sBench  = (lg == BLLANG_VI) ? "[OK:Ch\xE1\xBA\xA1y H\xE1\xBA\xBFt]" : (lg == BLLANG_ID ? "[OK:Mulai]" : "[OK:Run All]");
     const char* sAutoP  = (lg == BLLANG_VI) ? "T\xE1\xBB\xB0 \xC4\x90\xE1\xBB\x98NG [OK:Xem]" : (lg == BLLANG_ID ? "AUTO [OK:Putar]" : "AUTO  [OK:Play]");
     const char* sGameC  = (lg == BLLANG_VI) ? "M\xE1\xBA\xB6" "C \xC4\x90\xE1\xBB\x8ANH < >" : (lg == BLLANG_ID ? "GAME < >" : "GAME  < >");
@@ -2580,13 +2932,23 @@ void CBruceContainer::DrawDevMenu()
 
     if (iFrameIs16) Expand16To32();
     BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-    BLC_DrawRect(&iCanvas, 16, 12, 448, 296, 0, 0, 0, 110);
-    BLC_DrawRect(&iCanvas, 16, 12, 448, 2, 255, 220, 0, 255);
-    BLC_DrawRect(&iCanvas, 16, 306, 448, 2, 255, 220, 0, 255);
-    BLC_DrawTextBox(&iCanvas, 0, sTitle, 26, 16, 428, 22, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 220, 0, 255, 0, 0);
+    const TBool isPort = (iRenderW < iRenderH);
+    const float panX   = isPort ? 10.0f : 16.0f;
+    const float panW   = isPort ? 460.0f : 448.0f;
+    const float panY   = isPort ? 8.0f : 12.0f;
+    const float panH   = isPort ? 304.0f : 296.0f;
+    const float titY   = isPort ? 13.0f : 16.0f;
+    const float rowY0  = isPort ? 34.0f : 42.0f;
+    const float rowSt  = isPort ? 19.5f : 23.5f;
+    const float rowH   = isPort ? 18.0f : 22.0f;
+    const float footY  = isPort ? 290.0f : 282.0f;
+    const TInt vis     = isPort ? 13 : 10;
 
-    // Show scrolling window of 10 visible rows so text stays big, crisp & readable on 320x240!
-    const TInt vis = 10;
+    BLC_DrawRect(&iCanvas, panX, panY, panW, panH, 0, 0, 0, 110);
+    BLC_DrawRect(&iCanvas, panX, panY, panW, 2, 255, 220, 0, 255);
+    BLC_DrawRect(&iCanvas, panX, panY + panH - 2.0f, panW, 2, 255, 220, 0, 255);
+    BLC_DrawTextBox(&iCanvas, 0, sTitle, panX + 8.0f, titY, (TInt)(panW - 16.0f), 24, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 220, 0, 255, 0, 0);
+
     TInt top = iDevSel - vis / 2;
     if (top < 0) top = 0;
     if (top > KDevItems - vis) top = KDevItems - vis;
@@ -2594,9 +2956,9 @@ void CBruceContainer::DrawDevMenu()
     for (TInt r = 0; r < vis; ++r)
         {
         TInt i = top + r;
-        float ry = 42.0f + (float)r * 23.5f;
+        float ry = rowY0 + (float)r * rowSt;
         TBool sel = (i == iDevSel);
-        if (sel) BLC_DrawRect(&iCanvas, 22, ry, 436, 22, 255, 220, 0, 78);
+        if (sel) BLC_DrawRect(&iCanvas, panX + 6.0f, ry, panW - 12.0f, rowH, 255, 220, 0, 78);
 
         char val[64];
         val[0] = 0;
@@ -2651,12 +3013,12 @@ void CBruceContainer::DrawDevMenu()
             case 20: PutStr(val, iSceneAnim ? sOn : sOff); break;
             case 21: PutStr(val, iApp.prof.unlockAllFlag ? sUnl : "[OK]"); break;
             }
-        BLC_DrawTextBox(&iCanvas, 0, KDevLabels[lg][i], 30, ry + 1.0f, 185, 20, BLTXT_LEFT, BLTXT_SHADOW, 0,
+        BLC_DrawTextBox(&iCanvas, 0, KDevLabels[lg][i], panX + 12.0f, ry + 2.0f, 190, 22, BLTXT_LEFT, BLTXT_SHADOW, 0,
                         255, 255, sel ? 0 : 255, 255, 0, 0);
-        BLC_DrawTextBox(&iCanvas, 0, val, 216, ry + 1.0f, 236, 20, BLTXT_RIGHT, BLTXT_SHADOW, 0,
+        BLC_DrawTextBox(&iCanvas, 0, val, panX + 204.0f, ry + 2.0f, (TInt)(panW - 216.0f), 22, BLTXT_RIGHT, BLTXT_SHADOW, 0,
                         sel ? 255 : 210, 255, sel ? 80 : 230, 255, 0, 0);
         }
-    BLC_DrawTextBox(&iCanvas, 0, sFooter, 22, 282, 436, 20,
+    BLC_DrawTextBox(&iCanvas, 0, sFooter, panX + 6.0f, footY, (TInt)(panW - 12.0f), 22,
                     BLTXT_CENTER, BLTXT_SHADOW, 0, 140, 255, 140, 255, 0, 0);
     }
 
@@ -2729,10 +3091,11 @@ static const TUint8 KFont5x7[64][5] = {
     {0x40,0x40,0x40,0x40,0x40}  // '_' 95
 };
 
-static void DrawStr5x7_16(TUint16* aFb16, TInt aX, TInt aY, const char* aStr, TUint16 aCol)
+static void DrawStr5x7_16(TUint16* aFb16, TInt aW, TInt aH, TInt aX, TInt aY, const char* aStr, TUint16 aCol)
     {
+    if (aY < 0 || aY + 8 > aH) return;
     TInt x = aX;
-    for (const char* s = aStr; *s && x <= 314; ++s, x += 6)
+    for (const char* s = aStr; *s && x <= aW - 6; ++s, x += 6)
         {
         unsigned char c = (unsigned char)*s;
         if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
@@ -2742,23 +3105,24 @@ static void DrawStr5x7_16(TUint16* aFb16, TInt aX, TInt aY, const char* aStr, TU
             {
             TUint8 bits = g[col];
             if (!bits) continue;
-            TUint16* p = aFb16 + aY * 320 + x + col;
-            for (TInt row = 0; row < 7; ++row, bits >>= 1, p += 320)
+            TUint16* p = aFb16 + aY * aW + x + col;
+            for (TInt row = 0; row < 7; ++row, bits >>= 1, p += aW)
                 {
                 if (bits & 1u)
                     {
-                    p[321] = 0x0000u; // crisp 1px drop shadow
-                    p[0]   = aCol;
+                    p[aW + 1] = 0x0000u; // crisp 1px drop shadow
+                    p[0]      = aCol;
                     }
                 }
             }
         }
     }
 
-static void DrawStr5x7_32(TUint32* aFb32, TInt aX, TInt aY, const char* aStr, TUint32 aCol)
+static void DrawStr5x7_32(TUint32* aFb32, TInt aW, TInt aH, TInt aX, TInt aY, const char* aStr, TUint32 aCol)
     {
+    if (aY < 0 || aY + 8 > aH) return;
     TInt x = aX;
-    for (const char* s = aStr; *s && x <= 314; ++s, x += 6)
+    for (const char* s = aStr; *s && x <= aW - 6; ++s, x += 6)
         {
         unsigned char c = (unsigned char)*s;
         if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
@@ -2768,13 +3132,13 @@ static void DrawStr5x7_32(TUint32* aFb32, TInt aX, TInt aY, const char* aStr, TU
             {
             TUint8 bits = g[col];
             if (!bits) continue;
-            TUint32* p = aFb32 + aY * 320 + x + col;
-            for (TInt row = 0; row < 7; ++row, bits >>= 1, p += 320)
+            TUint32* p = aFb32 + aY * aW + x + col;
+            for (TInt row = 0; row < 7; ++row, bits >>= 1, p += aW)
                 {
                 if (bits & 1u)
                     {
-                    p[321] = 0xFF000000u;
-                    p[0]   = aCol;
+                    p[aW + 1] = 0xFF000000u;
+                    p[0]      = aCol;
                     }
                 }
             }
@@ -2783,6 +3147,7 @@ static void DrawStr5x7_32(TUint32* aFb32, TInt aX, TInt aY, const char* aStr, TU
 
 void CBruceContainer::DrawInfoOverlay()
     {
+    const TBool narrow = (iRenderW < 300);
     char l1[128], l2[128];
     char* o = PutStr(l1, "FPS:"); o = PutNum(o, iFps);
     o = PutStr(o, " SC:"); o = PutNum(o, iTScene);
@@ -2791,12 +3156,24 @@ void CBruceContainer::DrawInfoOverlay()
     o = PutStr(o, " PR:"); o = PutNum(o, iTPresent);
     o = PutStr(o, " T:"); PutNum(o, iCtx.st.trisDrawn);
 
-    o = PutStr(l2, "P1:"); o = PutNum(o, iBF.f[0].health);
-    o = PutStr(o, " P2:"); o = PutNum(o, iBF.f[1].health);
-    o = PutStr(o, " L"); o = PutNum(o, iGfxLevel);
-    o = PutStr(o, iFrameIs16 ? " 16B " : " 32B ");
-    o = PutStr(o, (iLastDispMode == EColor64K) ? "64K" : "16M");
-    o = PutStr(o, " SH:"); o = PutStr(o, iShadows ? "ON" : "OFF");
+    if (narrow)
+        {
+        o = PutStr(l2, "P1:"); o = PutNum(o, iBF.f[0].health);
+        o = PutStr(o, " P2:"); o = PutNum(o, iBF.f[1].health);
+        o = PutStr(o, " L"); o = PutNum(o, iGfxLevel);
+        o = PutStr(o, iFrameIs16 ? " 16B " : " 32B ");
+        o = PutStr(o, (iLastDispMode == EColor64K) ? "64K" : "16M");
+        o = PutStr(o, " S:"); o = PutStr(o, iShadows ? "1" : "0");
+        }
+    else
+        {
+        o = PutStr(l2, "P1:"); o = PutNum(o, iBF.f[0].health);
+        o = PutStr(o, " P2:"); o = PutNum(o, iBF.f[1].health);
+        o = PutStr(o, " L"); o = PutNum(o, iGfxLevel);
+        o = PutStr(o, iFrameIs16 ? " 16B " : " 32B ");
+        o = PutStr(o, (iLastDispMode == EColor64K) ? "64K" : "16M");
+        o = PutStr(o, " SH:"); o = PutStr(o, iShadows ? "ON" : "OFF");
+        }
     if (iAudio)
         {
         o = PutStr(o, " A:");
@@ -2817,23 +3194,24 @@ void CBruceContainer::DrawInfoOverlay()
         }
 
     const TInt scrY0 = 33, scrH = 24;
+    const TInt tx = narrow ? 4 : 6;
     if (iFrameIs16)
         {
         // Zero-cost direct RGB565 overlay (~0.08 ms vs ~9-10 ms BLC_DrawText!): 0 expand, 0 soft-float, 0 FPS drop!
-        TUint32* p32 = (TUint32*)(((TUint16*)iFb) + scrY0 * 320);
-        const TInt n32 = (320 * scrH) >> 1;
+        TUint32* p32 = (TUint32*)(((TUint16*)iFb) + scrY0 * iRenderW);
+        const TInt n32 = (iRenderW * scrH) >> 1;
         for (TInt i = 0; i < n32; ++i)
             p32[i] = (p32[i] >> 2) & 0x39E739E7u; // ~75% dark translucent bar, 2 px/word
-        DrawStr5x7_16((TUint16*)iFb, 6, scrY0 + 3,  l1, 0x7FE7u); // crisp bright green
-        DrawStr5x7_16((TUint16*)iFb, 6, scrY0 + 13, l2, 0xFFE7u); // crisp warm yellow
+        DrawStr5x7_16((TUint16*)iFb, iRenderW, iRenderH, tx, scrY0 + 3,  l1, 0x7FE7u); // crisp bright green
+        DrawStr5x7_16((TUint16*)iFb, iRenderW, iRenderH, tx, scrY0 + 13, l2, 0xFFE7u); // crisp warm yellow
         return;
         }
-    TUint32* p32 = iFb + scrY0 * 320;
-    const TInt n = 320 * scrH;
+    TUint32* p32 = iFb + scrY0 * iRenderW;
+    const TInt n = iRenderW * scrH;
     for (TInt i = 0; i < n; ++i)
         p32[i] = 0xFF000000u | ((p32[i] >> 2) & 0x003F3F3Fu);
-    DrawStr5x7_32(iFb, 6, scrY0 + 3,  l1, 0xFF78FF78u);
-    DrawStr5x7_32(iFb, 6, scrY0 + 13, l2, 0xFFFFFF78u);
+    DrawStr5x7_32(iFb, iRenderW, iRenderH, tx, scrY0 + 3,  l1, 0xFF78FF78u);
+    DrawStr5x7_32(iFb, iRenderW, iRenderH, tx, scrY0 + 13, l2, 0xFFFFFF78u);
     }
 
 void CBruceContainer::DrawFreeLookHint()
@@ -2849,10 +3227,11 @@ void CBruceContainer::DrawFreeLookHint()
                            : "OK/0:LOCK & PLAY   5:Reset   BACK:Exit");
     if (iFrameIs16) Expand16To32();
     BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-    BLC_DrawRect(&iCanvas, 0, 274, 480, 46, 0, 0, 0, 185);
-    BLC_DrawRect(&iCanvas, 0, 274, 480, 2, 100, 255, 255, 220);
-    BLC_DrawTextBox(&iCanvas, 0, l1, 8, 278, 464, 18, BLTXT_CENTER, BLTXT_SHADOW, 0, 120, 255, 255, 255, 0, 0);
-    BLC_DrawTextBox(&iCanvas, 0, l2, 8, 298, 464, 18, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 235, 90, 255, 0, 0);
+    const float hy = (iRenderW < iRenderH) ? 266.0f : 274.0f;
+    BLC_DrawRect(&iCanvas, 0, hy, 480, 50, 0, 0, 0, 185);
+    BLC_DrawRect(&iCanvas, 0, hy, 480, 2, 100, 255, 255, 220);
+    BLC_DrawTextBox(&iCanvas, 0, l1, 8, hy + 4.0f, 464, 18, BLTXT_CENTER, BLTXT_SHADOW, 0, 120, 255, 255, 255, 0, 0);
+    BLC_DrawTextBox(&iCanvas, 0, l2, 8, hy + 24.0f, 464, 18, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 235, 90, 255, 0, 0);
     }
 
 // =====================================================================================
@@ -3069,7 +3448,7 @@ void CBruceContainer::RunBenchMicro()
     TInt heapAvail = User::Heap().Available(heapBig);
 
     o = PutStr(o, "========================================================================\r\n");
-    o = PutStr(o, " BruceLee S60 v0.49.0 - REAL HARDWARE AUTO BENCH REPORT\r\n");
+    o = PutStr(o, " BruceLee S60 v0.52.0 - REAL HARDWARE AUTO BENCH REPORT\r\n");
     o = PutStr(o, "========================================================================\r\n");
     o = PutStr(o, "HW: uid="); o = PutHex32(o, (TUint32)machUid);
     o = PutStr(o, " cpu="); o = PutNum(o, cpuMhz);
@@ -3130,6 +3509,7 @@ void CBruceContainer::RunBenchMicro()
         o = PutStr(o, (mode == EColor64K) ? "64K" : "16MU"); o = PutStr(o, " pitch=");
         o = PutNum(o, pitch); o = PutStr(o, "\r\n");
 
+        if (iFrameIs16) Expand16To32();
         got = 0; copyUs = 0u; syncUs = 0u;
         iPresentSrc = iFb;
         for (TInt i = 0; i < 50; ++i)
@@ -3516,19 +3896,23 @@ void CBruceContainer::DrawBenchOverlay()
 
     if (iFrameIs16)
         {
-        // Partial-band 16-bit strip at bottom (scrY=214..239): ZERO Expand16To32(), keeps 16B Present16 active!
-        const TInt scrY0 = 214, scrH = 26, n = 320 * scrH;
-        TUint16* band16 = ((TUint16*)iFb) + scrY0 * 320;
+        // Partial-band 16-bit strip at bottom: ZERO Expand16To32(), keeps 16B Present16 active!
+        const TInt scrH = (iRenderW < iRenderH) ? 30 : 26;
+        const TInt scrY0 = iRenderH - scrH, n = iRenderW * scrH;
+        TUint16* band16 = ((TUint16*)iFb) + scrY0 * iRenderW;
         TUint32* scratch = iFb + 38400;
         for (TInt i = 0; i < n; ++i)
             {
             TUint32 c = band16[i];
             scratch[i] = 0xFF000000u | ((c & 0xF800u) << 8) | ((c & 0x07E0u) << 5) | ((c & 0x001Fu) << 3);
             }
+        const TInt savedVpY = iCanvas.vpY;
         BLC_BeginFrame(&iCanvas, (unsigned*)scratch);
+        iCanvas.vpY = 0;
         iCanvas.clip[0].y1 = scrH;
-        BLC_DrawRect(&iCanvas, 0, 0, 480, 34, 0, 0, 0, 195);
-        BLC_DrawText(&iCanvas, 0, msg, 8, 6, 464, 24, BLTXT_CENTER, BLTXT_SHADOW, 0, 110, 255, 140, 255, true, 0, 0);
+        BLC_DrawRect(&iCanvas, 0, 0, 480, 44, 0, 0, 0, 195);
+        BLC_DrawTextBox(&iCanvas, 0, msg, 8, 6, 464, 24, BLTXT_CENTER, BLTXT_SHADOW, 0, 110, 255, 140, 255, 0, 0);
+        iCanvas.vpY = savedVpY;
         for (TInt i = 0; i < n; ++i)
             {
             TUint32 p = scratch[i];
@@ -4136,6 +4520,12 @@ void CBruceContainer::UpdateCamera(TInt aDt)
             }
         for (TInt i = 0; i < 3; ++i) { iLockEye[i] = eye[i]; iLockTgt[i] = tgt[i]; }
         }
+    // Preserve exact 76.0 deg HFOV on portrait 240x320 so far-apart fighters NEVER clip off left/right edges!
+    if (iRenderW != 320)
+        {
+        focal = (focal * iRenderW + 160) / 320;
+        if (focal < 80) focal = 80;
+        }
     if (shakeRem > 0 && !iFreeLook && iCamLockMode == 0 && !isAnimCam && !(iBF.mActive && iBF.mState == BM_REPLAY))
         {
         // Exact CBeatEmUpCamera::Update (L217498-217532): subtle hit-impact roll (~0.01 rad * sin(rem)) around view axis!
@@ -4147,8 +4537,8 @@ void CBruceContainer::UpdateCamera(TInt aDt)
         {
         BL4_CamLookAt(&iCtx.cam, eye, tgt, focal);
         }
-    iCtx.cam.cx = 160 << 16;
-    iCtx.cam.cy = 120 << 16;
+    iCtx.cam.cx = (iRenderW >> 1) << 16;
+    iCtx.cam.cy = (iRenderH >> 1) << 16;
     }
 
 static TInt DiffMs(const TTime& aA, const TTime& aB) { return I64LOW(aA.MicroSecondsFrom(aB).Int64()) / 1000; }
@@ -4917,14 +5307,14 @@ static TBool HudImage(const TUint8* aHud, TInt aK, THudImg& aOut)
     return EFalse;
     }
 
-static void BlitHudRow(TUint32* aFb, const TUint32* aSrc, TInt aDstX, TInt aDstY, TInt aX0, TInt aX1)
+static void BlitHudRow(TUint32* aFb, TInt aFbW, TInt aFbH, const TUint32* aSrc, TInt aDstX, TInt aDstY, TInt aX0, TInt aX1)
     {
-    if (aDstY < 0 || aDstY >= 240) return;
+    if (aDstY < 0 || aDstY >= aFbH) return;
     TInt x0 = aX0, x1 = aX1;
     if (aDstX + x0 < 0) x0 = -aDstX;
-    if (aDstX + x1 > 320) x1 = 320 - aDstX;
+    if (aDstX + x1 > aFbW) x1 = aFbW - aDstX;
     if (x0 >= x1) return;
-    TUint32* dst = aFb + aDstY * 320 + aDstX + x0;
+    TUint32* dst = aFb + aDstY * aFbW + aDstX + x0;
     const TUint32* s = aSrc + x0;
     for (TInt n = x1 - x0; n > 0; --n, ++s, ++dst)
         {
@@ -4944,13 +5334,13 @@ static void BlitHudRow(TUint32* aFb, const TUint32* aSrc, TInt aDstX, TInt aDstY
         }
     }
 
-static void BlitHud(TUint32* aFb, const THudImg& aI, TInt aC0, TInt aC1)
+static void BlitHud(TUint32* aFb, TInt aFbW, TInt aFbH, const THudImg& aI, TInt aC0, TInt aC1)
     {
     if (aC0 < 0) aC0 = 0;
     if (aC1 > aI.w) aC1 = aI.w;
     if (aC0 >= aC1) return;
     for (TInt y = 0; y < aI.h; ++y)
-        BlitHudRow(aFb, aI.px + y * aI.w, aI.x, aI.y + y, aC0, aC1);
+        BlitHudRow(aFb, aFbW, aFbH, aI.px + y * aI.w, aI.x, aI.y + y, aC0, aC1);
     }
 
 void CBruceContainer::UpdateTexts()
@@ -5009,12 +5399,12 @@ void CBruceContainer::HudUpdate(TInt aDt)
         }
     }
 
-static void BlitScaled(TUint32* aFb, const BGImg& aI, TInt aCx, TInt aCy, TInt aScale, TInt aAlpha)
+static void BlitScaled(TUint32* aFb, TInt aFbW, TInt aFbH, const BGImg& aI, TInt aCx, TInt aCy, TInt aScale, TInt aAlpha)
     {
     if (aScale <= 0 || aAlpha <= 0) return;
     const TInt dw = (TInt)(((s64)aI.w * aScale) >> 16), dh = (TInt)(((s64)aI.h * aScale) >> 16);
     TInt x0 = aCx - dw / 2, y0 = aCy - dh / 2, x1 = x0 + dw, y1 = y0 + dh;
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > 320) x1 = 320; if (y1 > 240) y1 = 240;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > aFbW) x1 = aFbW; if (y1 > aFbH) y1 = aFbH;
     if (x0 >= x1 || y0 >= y1) return;
     const TInt inv = (TInt)(0xFFFFFFFFu / (TUint32)aScale);
     const TInt A = aAlpha > 65536 ? 256 : (aAlpha >> 8);
@@ -5028,7 +5418,7 @@ static void BlitScaled(TUint32* aFb, const BGImg& aI, TInt aCx, TInt aCy, TInt a
         const TInt ify = 256 - fy;
         const TUint32* r0 = aI.argb + vy * aI.w;
         const TUint32* r1 = aI.argb + vy1 * aI.w;
-        TUint32* d = aFb + y * 320 + x0;
+        TUint32* d = aFb + y * aFbW + x0;
         for (TInt x = x0; x < x1; ++x, ++d)
             {
             TInt u = (TInt)(((s64)(x - ox) * inv));
@@ -5062,14 +5452,28 @@ static void BlitScaled(TUint32* aFb, const BGImg& aI, TInt aCx, TInt aCy, TInt a
 void CBruceContainer::DrawTexts(TUint32* aFb)
     {
     if (!iGTok) return;
+    const TBool isPort = (iRenderW < 320);
+    const TInt scMul = (iRenderW == 320) ? 43691 : ((43691 * iRenderW) / 320);
     for (TInt q = 0; q < iNTxt; ++q)
         {
         const TInt id = iTxtId[q];
         if (id < 0 || id >= iGT.nAnim) continue;
         TInt img, size, x, y, al;
         if (!BG_Eval(&iGT, id, iSimMs - iTxtT[q], &img, &size, &x, &y, &al)) continue;
-        BlitScaled(aFb, iGT.img[img], (TInt)(((s64)x * 320) >> 16), (TInt)(((s64)y * 240) >> 16),
-                   (TInt)(((s64)size * 43691) >> 16), al);
+        TInt cx = (TInt)(((s64)x * iRenderW) >> 16);
+        const TInt cy = (TInt)(((s64)y * iRenderH) >> 16);
+        const TInt sc = (TInt)(((s64)size * scMul) >> 16);
+        if (isPort && sc > 0 && img >= 0 && img < iGT.nImg)
+            {
+            const TInt dw = (TInt)(((s64)iGT.img[img].w * sc) >> 16);
+            if (dw + 4 <= iRenderW)
+                {
+                const TInt minCx = (dw >> 1) + 2, maxCx = iRenderW - (dw >> 1) - 2;
+                if (cx < minCx) cx = minCx;
+                else if (cx > maxCx) cx = maxCx;
+                }
+            }
+        BlitScaled(aFb, iRenderW, iRenderH, iGT.img[img], cx, cy, sc, al);
         }
     }
 
@@ -5086,11 +5490,19 @@ void CBruceContainer::DrawHud(TUint32* aFb)
     if (iActiveReq.isAttract || !IsFightHudVisible(iBF)) return;
     if (!iFightOk || iHudCount < 7) return;
 
-    THudImg im[5], orL, orR, dotRed, dotYel;
-    for (TInt k = 0; k < 5; ++k)
-        { im[k].x = iHudTab[k].x; im[k].y = iHudTab[k].y; im[k].w = iHudTab[k].w; im[k].h = iHudTab[k].h; im[k].px = iHudTab[k].px; }
-    orL.x = iHudTab[5].x; orL.y = iHudTab[5].y; orL.w = iHudTab[5].w; orL.h = iHudTab[5].h; orL.px = iHudTab[5].px;
-    orR.x = iHudTab[6].x; orR.y = iHudTab[6].y; orR.w = iHudTab[6].w; orR.h = iHudTab[6].h; orR.px = iHudTab[6].px;
+    const TBool isPort = (iRenderW < 320);
+    THudImg im[7];
+    for (TInt k = 0; k < 7; ++k)
+        {
+        const TBool useSc = (isPort && iHudScaled32 && iHudScaled32Off[k] >= 0);
+        im[k].x = useSc ? iHudDrawX[k] : iHudTab[k].x;
+        im[k].y = iHudTab[k].y;
+        im[k].w = useSc ? iHudDrawW[k] : iHudTab[k].w;
+        im[k].h = iHudTab[k].h;
+        im[k].px = useSc ? (iHudScaled32 + iHudScaled32Off[k]) : iHudTab[k].px;
+        }
+    THudImg& orL = im[5];
+    THudImg& orR = im[6];
 
     // Fast pre-trimmed per-row alpha spans for hud[0] (skips 49% empty pixels, 100% bit-identical!)
     if (im[0].h <= 64)
@@ -5098,20 +5510,21 @@ void CBruceContainer::DrawHud(TUint32* aFb)
         for (TInt y = 0; y < im[0].h; ++y)
             {
             TInt x0 = iHud0Span0[y], x1 = iHud0Span1[y];
-            if (x0 < x1) BlitHudRow(aFb, im[0].px + y * im[0].w, im[0].x, im[0].y + y, x0, x1);
+            if (x0 < x1) BlitHudRow(aFb, iRenderW, iRenderH, im[0].px + y * im[0].w, im[0].x, im[0].y + y, x0, x1);
             }
         }
-    else BlitHud(aFb, im[0], 0, im[0].w);
+    else BlitHud(aFb, iRenderW, iRenderH, im[0], 0, im[0].w);
 
-    TInt v = orL.w * iHudOr[0] / (100 * 256);   BlitHud(aFb, orL, orL.w - v, orL.w);
-    v = orR.w * iHudOr[1] / (100 * 256);        BlitHud(aFb, orR, 0, v);
-    v = im[1].w * iHudLife[0] / (100 * 256);    BlitHud(aFb, im[1], im[1].w - v, im[1].w);
-    v = im[2].w * iHudLife[1] / (100 * 256);    BlitHud(aFb, im[2], 0, v);
-    v = im[3].w * iHudRage[0] / (100 * 256);    BlitHud(aFb, im[3], 0, v);
-    v = im[4].w * iHudRage[1] / (100 * 256);    BlitHud(aFb, im[4], im[4].w - v, im[4].w);
+    TInt v = orL.w * iHudOr[0] / (100 * 256);   BlitHud(aFb, iRenderW, iRenderH, orL, orL.w - v, orL.w);
+    v = orR.w * iHudOr[1] / (100 * 256);        BlitHud(aFb, iRenderW, iRenderH, orR, 0, v);
+    v = im[1].w * iHudLife[0] / (100 * 256);    BlitHud(aFb, iRenderW, iRenderH, im[1], im[1].w - v, im[1].w);
+    v = im[2].w * iHudLife[1] / (100 * 256);    BlitHud(aFb, iRenderW, iRenderH, im[2], 0, v);
+    v = im[3].w * iHudRage[0] / (100 * 256);    BlitHud(aFb, iRenderW, iRenderH, im[3], 0, v);
+    v = im[4].w * iHudRage[1] / (100 * 256);    BlitHud(aFb, iRenderW, iRenderH, im[4], im[4].w - v, im[4].w);
 
     if (!iBF.mCfg.infinite && iHudCount > 8)
         {
+        THudImg dotRed, dotYel;
         dotRed.x = iHudTab[7].x; dotRed.y = iHudTab[7].y; dotRed.w = iHudTab[7].w; dotRed.h = iHudTab[7].h; dotRed.px = iHudTab[7].px;
         dotYel.x = iHudTab[8].x; dotYel.y = iHudTab[8].y; dotYel.w = iHudTab[8].w; dotYel.h = iHudTab[8].h; dotYel.px = iHudTab[8].px;
         for (TInt p = 0; p < 2; ++p)
@@ -5119,31 +5532,44 @@ void CBruceContainer::DrawHud(TUint32* aFb)
                 {
                 THudImg d = (iBF.mWins[p] > k) ? dotYel : dotRed;
                 d.y = 32 * 2 / 3;
-                d.x = ((p ? 280 + 20 * k : 185 - 20 * k) * 2) / 3;
-                BlitHud(aFb, d, 0, d.w);
+                TInt dx320 = ((p ? 280 + 20 * k : 185 - 20 * k) * 2) / 3;
+                d.x = isPort ? (p ? (137 + 12 * k) : (92 - 12 * k)) : dx320;
+                BlitHud(aFb, iRenderW, iRenderH, d, 0, d.w);
                 }
         }
     for (TInt p = 0; p < 2; ++p)
         {
         TInt ni = 118 + 15 * p + KListIdx[iCharIdx[p]];
         THudImg nm;
+        TBool ok = EFalse;
         if (ni >= 0 && ni < iHudCount)
-            { nm.x = iHudTab[ni].x; nm.y = iHudTab[ni].y; nm.w = iHudTab[ni].w; nm.h = iHudTab[ni].h; nm.px = iHudTab[ni].px; BlitHud(aFb, nm, 0, nm.w); }
-        else if (HudImage(iHud, ni, nm)) BlitHud(aFb, nm, 0, nm.w);
+            { nm.x = iHudTab[ni].x; nm.y = iHudTab[ni].y; nm.w = iHudTab[ni].w; nm.h = iHudTab[ni].h; nm.px = iHudTab[ni].px; ok = ETrue; }
+        else ok = HudImage(iHud, ni, nm);
+        if (ok)
+            {
+            if (isPort) nm.x = (p == 0) ? 5 : (iRenderW - nm.w - 5);
+            BlitHud(aFb, iRenderW, iRenderH, nm, 0, nm.w);
+            }
         }
     if (iBF.mActive && iBF.mState >= BM_READY)
         {
         const TInt sec = iBF.mState >= BM_FIGHT ? iBF.mTimeLeft : iBF.mCfg.timeSec;
         THudImg ck;
         TInt k = iBF.mCfg.timeSec == 0 ? 117 : 17 + (sec < 0 ? 0 : sec > 99 ? 99 : sec);
+        TBool ok = EFalse;
         if (k >= 0 && k < iHudCount)
-            { ck.x = iHudTab[k].x; ck.y = iHudTab[k].y; ck.w = iHudTab[k].w; ck.h = iHudTab[k].h; ck.px = iHudTab[k].px; BlitHud(aFb, ck, 0, ck.w); }
-        else if (HudImage(iHud, k, ck)) BlitHud(aFb, ck, 0, ck.w);
+            { ck.x = iHudTab[k].x; ck.y = iHudTab[k].y; ck.w = iHudTab[k].w; ck.h = iHudTab[k].h; ck.px = iHudTab[k].px; ok = ETrue; }
+        else ok = HudImage(iHud, k, ck);
+        if (ok)
+            {
+            if (isPort) ck.x = (iRenderW - ck.w) >> 1;
+            BlitHud(aFb, iRenderW, iRenderH, ck, 0, ck.w);
+            }
         }
     DrawTexts(aFb);
     }
 
-static void BlitHud16PackedSpan(TUint16* aFb16, const TUint32* aPack,
+static void BlitHud16PackedSpan(TUint16* aFb16, TInt aFbW, TInt aFbH, const TUint32* aPack,
                                 const TInt16* aS0, const TInt16* aS1,
                                 TInt aDstX, TInt aDstY, TInt aW, TInt aH, TInt aC0, TInt aC1);
 
@@ -5198,17 +5624,20 @@ void CBruceContainer::DrawModeHudText()
         if (!pua[0]) return;
         if (iFrameIs16)
             {
-            const TInt scrY0 = 207, scrH = 33, n = 320 * scrH;
-            TUint16* band16 = ((TUint16*)iFb) + scrY0 * 320;
+            const TInt scrH = 33, scrY0 = iRenderH - scrH, n = iRenderW * scrH;
+            TUint16* band16 = ((TUint16*)iFb) + scrY0 * iRenderW;
             TUint32* scratch = iFb + 38400;
             for (TInt i = 0; i < n; ++i)
                 {
                 TUint32 c = band16[i];
                 scratch[i] = 0xFF000000u | ((c & 0xF800u) << 8) | ((c & 0x07E0u) << 5) | ((c & 0x001Fu) << 3);
                 }
+            const TInt savedVpY = iCanvas.vpY;
             BLC_BeginFrame(&iCanvas, (unsigned*)scratch);
+            iCanvas.vpY = 0;
             iCanvas.clip[0].y1 = scrH;
             BLApp_DrawKeySeq(&iCanvas, &iApp.prof, pua, 0, 0, 0, 40.0f, 6.0f, 400.0f, 34.0f, BLTXT_CENTER);
+            iCanvas.vpY = savedVpY;
             for (TInt i = 0; i < n; ++i)
                 {
                 TUint32 p = scratch[i];
@@ -5217,18 +5646,19 @@ void CBruceContainer::DrawModeHudText()
             return;
             }
         BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-        BLApp_DrawKeySeq(&iCanvas, &iApp.prof, pua, 0, 0, 0, 40.0f, 282.0f, 400.0f, 34.0f, BLTXT_CENTER);
+        const float ky32 = (iRenderW < iRenderH) ? 286.0f : 282.0f;
+        BLApp_DrawKeySeq(&iCanvas, &iApp.prof, pua, 0, 0, 0, 40.0f, ky32, 400.0f, 34.0f, BLTXT_CENTER);
         return;
         }
     if (!buf[0]) return;
     if (iFrameIs16)
         {
-        const TInt scrY0 = 207, scrH = KModeHudH, n = 320 * scrH;
+        const TInt scrH = KModeHudH, scrY0 = iRenderH - scrH, n = iRenderW * scrH;
         // Cached 16-bit packed bottom HUD ("STAGE 1" / "WINS: 0") (v0.43.0):
         // Renders Candara + drop shadow ONCE per text change via 2-bg alpha recovery -> 0.04 ms/frame (~80x faster)!
         if (!iActiveReq.hudShowTimer)
             {
-            if (!iModeHudPack) iModeHudPack = (TUint32*)User::Alloc(n * 4);
+            if (!iModeHudPack) iModeHudPack = (TUint32*)User::Alloc(320 * KModeHudH * 4);
             if (iModeHudPack)
                 {
                 TBool same = (iModeHudLang == iCurLangId);
@@ -5241,23 +5671,27 @@ void CBruceContainer::DrawModeHudText()
                     }
                 if (!same)
                     {
-                    TUint32* scratchB = iFb + 38400;         // 10,560 words in upper free half of iFb
-                    TUint32* scratchW = iFb + 38400 + n;     // 10,560 words (21,120 < 38,400 words free!)
+                    TUint32* scratchB = iFb + 38400;         // <=10,560 words in upper free half of iFb
+                    TUint32* scratchW = iFb + 38400 + n;     // <=10,560 words (<=21,120 < 38,400 words free!)
+                    const TInt savedVpY = iCanvas.vpY;
                     Mem::FillZ(scratchB, n * 4);
                     BLC_BeginFrame(&iCanvas, (unsigned*)scratchB);
+                    iCanvas.vpY = 0;
                     iCanvas.clip[0].y1 = scrH;
                     BLC_DrawTextBox(&iCanvas, 0, buf, 40, 4, 400, 38, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 255, 255, 240, 0, 0);
                     Mem::Fill(scratchW, n * 4, 0xFF);
                     BLC_BeginFrame(&iCanvas, (unsigned*)scratchW);
+                    iCanvas.vpY = 0;
                     iCanvas.clip[0].y1 = scrH;
                     BLC_DrawTextBox(&iCanvas, 0, buf, 40, 4, 400, 38, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 255, 255, 240, 0, 0);
+                    iCanvas.vpY = savedVpY;
                     for (TInt y = 0; y < scrH; ++y)
                         {
-                        TInt s0 = 320, s1 = 0;
-                        const TUint32* rB = scratchB + y * 320;
-                        const TUint32* rW = scratchW + y * 320;
-                        TUint32* dstP = iModeHudPack + y * 320;
-                        for (TInt x = 0; x < 320; ++x)
+                        TInt s0 = iRenderW, s1 = 0;
+                        const TUint32* rB = scratchB + y * iRenderW;
+                        const TUint32* rW = scratchW + y * iRenderW;
+                        TUint32* dstP = iModeHudPack + y * iRenderW;
+                        for (TInt x = 0; x < iRenderW; ++x)
                             {
                             TUint32 pb = rB[x], pw = rW[x];
                             TInt br = (TInt)((pb >> 16) & 255u), bg = (TInt)((pb >> 8) & 255u), bb = (TInt)(pb & 255u);
@@ -5285,21 +5719,24 @@ void CBruceContainer::DrawModeHudText()
                     iModeHudKey[k] = 0;
                     iModeHudLang = iCurLangId;
                     }
-                BlitHud16PackedSpan((TUint16*)iFb, iModeHudPack, iModeHudSpan0, iModeHudSpan1, 0, scrY0, 320, scrH, 0, 320);
+                BlitHud16PackedSpan((TUint16*)iFb, iRenderW, iRenderH, iModeHudPack, iModeHudSpan0, iModeHudSpan1, 0, scrY0, iRenderW, scrH, 0, iRenderW);
                 return;
                 }
             }
         // Fallback / Time Attack live centisecond timer: partial-band 16-bit bottom HUD
-        TUint16* band16 = ((TUint16*)iFb) + scrY0 * 320;
+        TUint16* band16 = ((TUint16*)iFb) + scrY0 * iRenderW;
         TUint32* scratch = iFb + 38400;
         for (TInt i = 0; i < n; ++i)
             {
             TUint32 c = band16[i];
             scratch[i] = 0xFF000000u | ((c & 0xF800u) << 8) | ((c & 0x07E0u) << 5) | ((c & 0x001Fu) << 3);
             }
+        const TInt savedVpY = iCanvas.vpY;
         BLC_BeginFrame(&iCanvas, (unsigned*)scratch);
+        iCanvas.vpY = 0;
         iCanvas.clip[0].y1 = scrH;
         BLC_DrawTextBox(&iCanvas, 0, buf, 40, 4, 400, 38, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 255, 255, 240, 0, 0);
+        iCanvas.vpY = savedVpY;
         for (TInt i = 0; i < n; ++i)
             {
             TUint32 p = scratch[i];
@@ -5308,62 +5745,175 @@ void CBruceContainer::DrawModeHudText()
         return;
         }
     BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-    BLC_DrawTextBox(&iCanvas, 0, buf, 40, 280, 400, 38, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 255, 255, 240, 0, 0);
+    const float ty32 = (iRenderW < iRenderH) ? 286.0f : 280.0f;
+    BLC_DrawTextBox(&iCanvas, 0, buf, 40, ty32, 400, 38, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 255, 255, 240, 0, 0);
     }
 
 void CBruceContainer::Present(TUint8* aDst, TInt aMode, TInt aPitch)
     {
     const TUint32* src = iPresentSrc;
-    TInt maxH = Rect().Height();
-    if (maxH <= 0 || maxH > 240) maxH = 240;
-    if (aMode == EColor16MU || aMode == EColor16MA)
+    const TBool is32 = (aMode == EColor16MU || aMode == EColor16MA || aMode == EColor16MAP);
+    const TBool needA = (aMode == EColor16MA || aMode == EColor16MAP);
+    const TInt dstH = (iDispH > 0) ? iDispH : iRenderH;
+    const TInt dstW = (iDispW > 0) ? iDispW : iRenderW;
+
+    if (iBlitMode == EBlit1to1)
         {
-        TInt maxW = aPitch >> 2;
-        if (maxW > 320) maxW = 320;
-        if (aPitch == 320 * 4 && maxW == 320)
+        TInt maxH = dstH;
+        if (maxH > iRenderH) maxH = iRenderH;
+        if (is32)
             {
-            Mem::Copy(aDst, src, 320 * maxH * 4);
+            TInt maxW = aPitch >> 2;
+            if (maxW > iRenderW) maxW = iRenderW;
+            if (!needA && aPitch == iRenderW * 4 && maxW == iRenderW)
+                {
+                Mem::Copy(aDst, src, iRenderW * maxH * 4);
+                }
+            else if (!needA)
+                {
+                for (TInt y = 0; y < maxH; ++y)
+                    {
+                    Mem::Copy(aDst + y * aPitch, src, maxW * 4);
+                    src += iRenderW;
+                    }
+                }
+            else
+                {
+                for (TInt y = 0; y < maxH; ++y)
+                    {
+                    TUint32* d = (TUint32*)(aDst + y * aPitch);
+                    for (TInt x = 0; x < maxW; ++x) d[x] = src[x] | 0xFF000000u;
+                    src += iRenderW;
+                    }
+                }
             }
-        else
+        else if (aMode == EColor64K)
             {
+            TInt maxW = aPitch >> 1;
+            if (maxW > iRenderW) maxW = iRenderW;
+            const TBool aligned = ((((unsigned long)aDst) & 3u) == 0u) && ((aPitch & 3) == 0);
             for (TInt y = 0; y < maxH; ++y)
                 {
-                Mem::Copy(aDst + y * aPitch, src, maxW * 4);
-                src += 320;
+                TUint16* d = (TUint16*)(aDst + y * aPitch);
+                if (aligned)
+                    {
+                    TUint32* d32 = (TUint32*)d;
+                    TInt pairs = maxW >> 1;
+                    for (TInt i = 0; i < pairs; ++i)
+                        {
+                        TUint32 p0 = src[i * 2], p1 = src[i * 2 + 1];
+                        TUint32 c0 = ((p0 >> 8) & 0xF800u) | ((p0 >> 5) & 0x07E0u) | ((p0 >> 3) & 0x001Fu);
+                        TUint32 c1 = ((p1 >> 8) & 0xF800u) | ((p1 >> 5) & 0x07E0u) | ((p1 >> 3) & 0x001Fu);
+                        d32[i] = c0 | (c1 << 16);
+                        }
+                    if (maxW & 1)
+                        {
+                        TUint32 p = src[maxW - 1];
+                        d[maxW - 1] = (TUint16)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu));
+                        }
+                    }
+                else
+                    {
+                    for (TInt i = 0; i < maxW; ++i)
+                        { TUint32 p = src[i]; d[i] = (TUint16)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu)); }
+                    }
+                src += iRenderW;
                 }
+            }
+        return;
+        }
+
+    if (iBlitMode == EBlit2x)
+        {
+        const TInt srcH = iRenderH, srcW = iRenderW;
+        if (is32)
+            {
+            TInt maxSW = (aPitch >> 2) >> 1;
+            if (maxSW > srcW) maxSW = srcW;
+            for (TInt y = 0; y < srcH; ++y)
+                {
+                TUint32* d0 = (TUint32*)(aDst + (y * 2) * aPitch);
+                TUint32* d1 = (TUint32*)(aDst + (y * 2 + 1) * aPitch);
+                const TUint32* s = src + y * srcW;
+                TInt x = 0;
+                for (; x + 1 < maxSW; x += 2)
+                    {
+                    TUint32 p0 = s[x] | 0xFF000000u;
+                    TUint32 p1 = s[x + 1] | 0xFF000000u;
+                    d0[0] = p0; d0[1] = p0; d0[2] = p1; d0[3] = p1; d0 += 4;
+                    d1[0] = p0; d1[1] = p0; d1[2] = p1; d1[3] = p1; d1 += 4;
+                    }
+                if (x < maxSW)
+                    {
+                    TUint32 p0 = s[x] | 0xFF000000u;
+                    d0[0] = p0; d0[1] = p0;
+                    d1[0] = p0; d1[1] = p0;
+                    }
+                }
+            }
+        else if (aMode == EColor64K)
+            {
+            TInt maxSW = (aPitch >> 1) >> 1;
+            if (maxSW > srcW) maxSW = srcW;
+            const TBool aligned = ((((unsigned long)aDst) & 3u) == 0u) && ((aPitch & 3) == 0);
+            for (TInt y = 0; y < srcH; ++y)
+                {
+                const TUint32* s = src + y * srcW;
+                if (aligned)
+                    {
+                    TUint32* d0 = (TUint32*)(aDst + (y * 2) * aPitch);
+                    TUint32* d1 = (TUint32*)(aDst + (y * 2 + 1) * aPitch);
+                    for (TInt x = 0; x < maxSW; ++x)
+                        {
+                        TUint32 p = s[x];
+                        TUint32 c = ((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu);
+                        TUint32 cc = c | (c << 16);
+                        d0[x] = cc; d1[x] = cc;
+                        }
+                    }
+                else
+                    {
+                    TUint16* d0 = (TUint16*)(aDst + (y * 2) * aPitch);
+                    TUint16* d1 = (TUint16*)(aDst + (y * 2 + 1) * aPitch);
+                    for (TInt x = 0; x < maxSW; ++x)
+                        {
+                        TUint32 p = s[x];
+                        TUint16 c = (TUint16)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu));
+                        d0[x * 2] = c; d0[x * 2 + 1] = c;
+                        d1[x * 2] = c; d1[x * 2 + 1] = c;
+                        }
+                    }
+                }
+            }
+        return;
+        }
+
+    // EBlitLut: zero-division precomputed xMap/yMap upscale for any screen geometry (360x640, 640x360, etc.)
+    if (!iBlitXMap || !iBlitYMap) return;
+    if (is32)
+        {
+        TInt maxW = aPitch >> 2;
+        if (maxW > dstW) maxW = dstW;
+        for (TInt y = 0; y < dstH; ++y)
+            {
+            const TUint32* srow = src + (TInt)iBlitYMap[y] * iRenderW;
+            TUint32* d = (TUint32*)(aDst + y * aPitch);
+            for (TInt x = 0; x < maxW; ++x) d[x] = srow[iBlitXMap[x]] | 0xFF000000u;
             }
         }
     else if (aMode == EColor64K)
         {
         TInt maxW = aPitch >> 1;
-        if (maxW > 320) maxW = 320;
-        const TBool aligned = ((((unsigned long)aDst) & 3u) == 0u) && ((aPitch & 3) == 0);
-        for (TInt y = 0; y < maxH; ++y)
+        if (maxW > dstW) maxW = dstW;
+        for (TInt y = 0; y < dstH; ++y)
             {
+            const TUint32* srow = src + (TInt)iBlitYMap[y] * iRenderW;
             TUint16* d = (TUint16*)(aDst + y * aPitch);
-            if (aligned)
+            for (TInt x = 0; x < maxW; ++x)
                 {
-                TUint32* d32 = (TUint32*)d;
-                TInt pairs = maxW >> 1;
-                for (TInt i = 0; i < pairs; ++i)
-                    {
-                    TUint32 p0 = src[i * 2], p1 = src[i * 2 + 1];
-                    TUint32 c0 = ((p0 >> 8) & 0xF800u) | ((p0 >> 5) & 0x07E0u) | ((p0 >> 3) & 0x001Fu);
-                    TUint32 c1 = ((p1 >> 8) & 0xF800u) | ((p1 >> 5) & 0x07E0u) | ((p1 >> 3) & 0x001Fu);
-                    d32[i] = c0 | (c1 << 16);
-                    }
-                if (maxW & 1)
-                    {
-                    TUint32 p = src[maxW - 1];
-                    d[maxW - 1] = (TUint16)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu));
-                    }
+                TUint32 p = srow[iBlitXMap[x]];
+                d[x] = (TUint16)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu));
                 }
-            else
-                {
-                for (TInt i = 0; i < maxW; ++i)
-                    { TUint32 p = src[i]; d[i] = (TUint16)(((p >> 8) & 0xF800u) | ((p >> 5) & 0x07E0u) | ((p >> 3) & 0x001Fu)); }
-                }
-            src += 320;
             }
         }
     }
@@ -5497,6 +6047,48 @@ static __attribute__((noinline)) void BlitRow565To16MU_ARM(
         : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "cc", "memory"
     );
     }
+
+/* Zero-LUT pure-register 2x integer ARMv6 upscaler for Nokia E6-00 (640x480 VGA 4:3) & 480x640:
+ * Converts 2 RGB565 source pixels into 8 opaque XRGB8888 (0xFFRRGGBB -> safe for 16MU/16MA/16MAP!)
+ * destination pixels across 2 consecutive rows (y*2, y*2+1) with 2x 4-word STMIA bursts!
+ * 100% pure ARMv6 (0 ARMv6K instructions, 0 LUT loads, handles arbitrary line pitch). */
+static __attribute__((noinline)) void BlitRow565To16MU_2x_ARM(
+    TUint32* aDst0, TUint32* aDst1, const TUint16* aSrc, TInt aPairs)
+    {
+    register TUint32*       rDst0 __asm__("r0") = aDst0;
+    register TUint32*       rDst1 __asm__("r1") = aDst1;
+    register const TUint16* rSrc  __asm__("r2") = aSrc;
+    register TInt           rCnt  __asm__("r3") = aPairs;
+    __asm__ __volatile__(
+        "mov    r8,  #0xF80000\n\t"
+        "mov    r9,  #0xFC00\n\t"
+        "mov    r10, #0xF8\n\t"
+        "1:\n\t"
+        "ldr    r11, [r2], #4\n\t"
+        "pld    [r2, #64]\n\t"
+        "and    r4,  r8,  r11, lsl #8\n\t"
+        "and    r12, r9,  r11, lsl #5\n\t"
+        "and    r5,  r10, r11, lsl #3\n\t"
+        "orr    r4,  r4,  #0xFF000000\n\t"
+        "orr    r4,  r4,  r12\n\t"
+        "and    r6,  r8,  r11, lsr #8\n\t"
+        "orr    r4,  r4,  r5\n\t"
+        "and    r12, r9,  r11, lsr #11\n\t"
+        "mov    r5,  r4\n\t"
+        "and    r7,  r10, r11, lsr #13\n\t"
+        "orr    r6,  r6,  #0xFF000000\n\t"
+        "orr    r6,  r6,  r12\n\t"
+        "subs   r3,  r3,  #1\n\t"
+        "orr    r6,  r6,  r7\n\t"
+        "mov    r7,  r6\n\t"
+        "stmia  r0!, {r4, r5, r6, r7}\n\t"
+        "stmia  r1!, {r4, r5, r6, r7}\n\t"
+        "bne    1b\n\t"
+        : "+r"(rDst0), "+r"(rDst1), "+r"(rSrc), "+r"(rCnt)
+        :
+        : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "cc", "memory"
+    );
+    }
 #define BL_HAS_ARMV6_PRESENT16 1
 #endif
 
@@ -5565,15 +6157,16 @@ static __attribute__((noinline)) void Expand16To32_ARM(TUint32* aDstEnd, const T
 void CBruceContainer::Expand16To32()
     {
     if (!iFrameIs16 || !iFb) return;
+    const TInt nPx = iRenderW * iRenderH;
 #ifdef BL_HAS_ARMV6_PRESENT16
-    Expand16To32_ARM(iFb + 320 * 240, ((const TUint16*)iFb) + 320 * 240, (320 * 240) >> 2);
+    Expand16To32_ARM(iFb + nPx, ((const TUint16*)iFb) + nPx, nPx >> 2);
 #else
     InitLut565();
     const TUint16* s = (const TUint16*)iFb;
     TUint32* d = iFb;
     const TUint32* lo = g_lut565;
     const TUint32* hi = g_lut565 + 256;
-    for (TInt i = 320 * 240 - 1; i >= 0; --i)
+    for (TInt i = nPx - 1; i >= 0; --i)
         {
         TUint32 c = s[i];
         d[i] = lo[c & 255u] | hi[c >> 8];
@@ -5583,15 +6176,15 @@ void CBruceContainer::Expand16To32()
     iCtx.fb16 = 0;
     }
 
-static void BlitHudRow16Fast(TUint16* aFb16, const TUint32* aPack,
+static void BlitHudRow16Fast(TUint16* aFb16, TInt aFbW, TInt aFbH, const TUint32* aPack,
                              TInt aDstX, TInt aDstY, TInt aX0, TInt aX1)
     {
-    if (aDstY < 0 || aDstY >= 240) return;
+    if (aDstY < 0 || aDstY >= aFbH) return;
     TInt x0 = aX0, x1 = aX1;
     if (aDstX + x0 < 0) x0 = -aDstX;
-    if (aDstX + x1 > 320) x1 = 320 - aDstX;
+    if (aDstX + x1 > aFbW) x1 = aFbW - aDstX;
     if (x0 >= x1) return;
-    TUint16* dst = aFb16 + aDstY * 320 + aDstX + x0;
+    TUint16* dst = aFb16 + aDstY * aFbW + aDstX + x0;
     const TUint32* s = aPack + x0;
     for (TInt n = x1 - x0; n > 0; --n, ++s, ++dst)
         {
@@ -5608,7 +6201,7 @@ static void BlitHudRow16Fast(TUint16* aFb16, const TUint32* aPack,
         }
     }
 
-static void BlitHud16PackedSpan(TUint16* aFb16, const TUint32* aPack,
+static void BlitHud16PackedSpan(TUint16* aFb16, TInt aFbW, TInt aFbH, const TUint32* aPack,
                                 const TInt16* aS0, const TInt16* aS1,
                                 TInt aDstX, TInt aDstY, TInt aW, TInt aH, TInt aC0, TInt aC1)
     {
@@ -5619,18 +6212,18 @@ static void BlitHud16PackedSpan(TUint16* aFb16, const TUint32* aPack,
         {
         TInt x0 = (y < 64 && aS0[y] > aC0) ? (TInt)aS0[y] : aC0;
         TInt x1 = (y < 64 && aS1[y] < aC1) ? (TInt)aS1[y] : aC1;
-        if (x0 < x1) BlitHudRow16Fast(aFb16, aPack + y * aW, aDstX, aDstY + y, x0, x1);
+        if (x0 < x1) BlitHudRow16Fast(aFb16, aFbW, aFbH, aPack + y * aW, aDstX, aDstY + y, x0, x1);
         }
     }
 
-static void BlitHudRow16(TUint16* aFb16, const TUint32* aSrc, TInt aDstX, TInt aDstY, TInt aX0, TInt aX1)
+static void BlitHudRow16(TUint16* aFb16, TInt aFbW, TInt aFbH, const TUint32* aSrc, TInt aDstX, TInt aDstY, TInt aX0, TInt aX1)
     {
-    if (aDstY < 0 || aDstY >= 240) return;
+    if (aDstY < 0 || aDstY >= aFbH) return;
     TInt x0 = aX0, x1 = aX1;
     if (aDstX + x0 < 0) x0 = -aDstX;
-    if (aDstX + x1 > 320) x1 = 320 - aDstX;
+    if (aDstX + x1 > aFbW) x1 = aFbW - aDstX;
     if (x0 >= x1) return;
-    TUint16* dst = aFb16 + aDstY * 320 + aDstX + x0;
+    TUint16* dst = aFb16 + aDstY * aFbW + aDstX + x0;
     const TUint32* s = aSrc + x0;
     for (TInt n = x1 - x0; n > 0; --n, ++s, ++dst)
         {
@@ -5651,21 +6244,21 @@ static void BlitHudRow16(TUint16* aFb16, const TUint32* aSrc, TInt aDstX, TInt a
         }
     }
 
-static void BlitHud16(TUint16* aFb16, const THudImg& aI, TInt aC0, TInt aC1)
+static void BlitHud16(TUint16* aFb16, TInt aFbW, TInt aFbH, const THudImg& aI, TInt aC0, TInt aC1)
     {
     if (aC0 < 0) aC0 = 0;
     if (aC1 > aI.w) aC1 = aI.w;
     if (aC0 >= aC1) return;
     for (TInt y = 0; y < aI.h; ++y)
-        BlitHudRow16(aFb16, aI.px + y * aI.w, aI.x, aI.y + y, aC0, aC1);
+        BlitHudRow16(aFb16, aFbW, aFbH, aI.px + y * aI.w, aI.x, aI.y + y, aC0, aC1);
     }
 
-static void BlitScaled16(TUint16* aFb16, const BGImg& aI, TInt aCx, TInt aCy, TInt aScale, TInt aAlpha)
+static void BlitScaled16(TUint16* aFb16, TInt aFbW, TInt aFbH, const BGImg& aI, TInt aCx, TInt aCy, TInt aScale, TInt aAlpha)
     {
     if (aScale <= 0 || aAlpha <= 0) return;
     const TInt dw = (TInt)(((s64)aI.w * aScale) >> 16), dh = (TInt)(((s64)aI.h * aScale) >> 16);
     TInt x0 = aCx - dw / 2, y0 = aCy - dh / 2, x1 = x0 + dw, y1 = y0 + dh;
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > 320) x1 = 320; if (y1 > 240) y1 = 240;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > aFbW) x1 = aFbW; if (y1 > aFbH) y1 = aFbH;
     if (x0 >= x1 || y0 >= y1) return;
     const TInt inv = (TInt)(0xFFFFFFFFu / (TUint32)aScale);
     const TInt A = aAlpha > 65536 ? 256 : (aAlpha >> 8);
@@ -5679,7 +6272,7 @@ static void BlitScaled16(TUint16* aFb16, const BGImg& aI, TInt aCx, TInt aCy, TI
         const TInt ify = 256 - fy;
         const TUint32* r0 = aI.argb + vy * aI.w;
         const TUint32* r1 = aI.argb + vy1 * aI.w;
-        TUint16* d = aFb16 + y * 320 + x0;
+        TUint16* d = aFb16 + y * aFbW + x0;
         for (TInt x = x0; x < x1; ++x, ++d)
             {
             TInt u = (TInt)(((s64)(x - ox) * inv));
@@ -5715,14 +6308,28 @@ static void BlitScaled16(TUint16* aFb16, const BGImg& aI, TInt aCx, TInt aCy, TI
 void CBruceContainer::DrawTexts16(TUint16* aFb16)
     {
     if (!iGTok) return;
+    const TBool isPort = (iRenderW < 320);
+    const TInt scMul = (iRenderW == 320) ? 43691 : ((43691 * iRenderW) / 320);
     for (TInt q = 0; q < iNTxt; ++q)
         {
         const TInt id = iTxtId[q];
         if (id < 0 || id >= iGT.nAnim) continue;
         TInt img, size, x, y, al;
         if (!BG_Eval(&iGT, id, iSimMs - iTxtT[q], &img, &size, &x, &y, &al)) continue;
-        BlitScaled16(aFb16, iGT.img[img], (TInt)(((s64)x * 320) >> 16), (TInt)(((s64)y * 240) >> 16),
-                     (TInt)(((s64)size * 43691) >> 16), al);
+        TInt cx = (TInt)(((s64)x * iRenderW) >> 16);
+        const TInt cy = (TInt)(((s64)y * iRenderH) >> 16);
+        const TInt sc = (TInt)(((s64)size * scMul) >> 16);
+        if (isPort && sc > 0 && img >= 0 && img < iGT.nImg)
+            {
+            const TInt dw = (TInt)(((s64)iGT.img[img].w * sc) >> 16);
+            if (dw + 4 <= iRenderW)
+                {
+                const TInt minCx = (dw >> 1) + 2, maxCx = iRenderW - (dw >> 1) - 2;
+                if (cx < minCx) cx = minCx;
+                else if (cx > maxCx) cx = maxCx;
+                }
+            }
+        BlitScaled16(aFb16, iRenderW, iRenderH, iGT.img[img], cx, cy, sc, al);
         }
     }
 
@@ -5731,16 +6338,24 @@ void CBruceContainer::DrawHud16(TUint16* aFb16)
     if (iActiveReq.isAttract || !IsFightHudVisible(iBF)) return;
     if (!iFightOk || iHudCount < 7) return;
 
-    THudImg im[5], orL, orR, dotRed, dotYel;
-    for (TInt k = 0; k < 5; ++k)
-        { im[k].x = iHudTab[k].x; im[k].y = iHudTab[k].y; im[k].w = iHudTab[k].w; im[k].h = iHudTab[k].h; im[k].px = iHudTab[k].px; }
-    orL.x = iHudTab[5].x; orL.y = iHudTab[5].y; orL.w = iHudTab[5].w; orL.h = iHudTab[5].h; orL.px = iHudTab[5].px;
-    orR.x = iHudTab[6].x; orR.y = iHudTab[6].y; orR.w = iHudTab[6].w; orR.h = iHudTab[6].h; orR.px = iHudTab[6].px;
-
+    const TBool isPort = (iRenderW < 320);
     const TBool hasPack = (iHudPack != NULL);
+    THudImg im[7];
+    for (TInt k = 0; k < 7; ++k)
+        {
+        const TBool hasSc = (iHudDrawW[k] > 0);
+        im[k].x = hasSc ? iHudDrawX[k] : iHudTab[k].x;
+        im[k].y = iHudTab[k].y;
+        im[k].w = hasSc ? iHudDrawW[k] : iHudTab[k].w;
+        im[k].h = iHudTab[k].h;
+        im[k].px = (isPort && iHudScaled32 && iHudScaled32Off[k] >= 0) ? (iHudScaled32 + iHudScaled32Off[k]) : iHudTab[k].px;
+        }
+    THudImg& orL = im[5];
+    THudImg& orR = im[6];
+
     if (hasPack && iHudPackOff[0] >= 0)
         {
-        BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[0], iHudSpan0[0], iHudSpan1[0],
+        BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[0], iHudSpan0[0], iHudSpan1[0],
                             im[0].x, im[0].y, im[0].w, im[0].h, 0, im[0].w);
         }
     else if (im[0].h <= 64)
@@ -5748,32 +6363,33 @@ void CBruceContainer::DrawHud16(TUint16* aFb16)
         for (TInt y = 0; y < im[0].h; ++y)
             {
             TInt x0 = iHud0Span0[y], x1 = iHud0Span1[y];
-            if (x0 < x1) BlitHudRow16(aFb16, im[0].px + y * im[0].w, im[0].x, im[0].y + y, x0, x1);
+            if (x0 < x1) BlitHudRow16(aFb16, iRenderW, iRenderH, im[0].px + y * im[0].w, im[0].x, im[0].y + y, x0, x1);
             }
         }
-    else BlitHud16(aFb16, im[0], 0, im[0].w);
+    else BlitHud16(aFb16, iRenderW, iRenderH, im[0], 0, im[0].w);
 
     TInt v = orL.w * iHudOr[0] / (100 * 256);
-    if (hasPack && iHudPackOff[5] >= 0) BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[5], iHudSpan0[5], iHudSpan1[5], orL.x, orL.y, orL.w, orL.h, orL.w - v, orL.w);
-    else BlitHud16(aFb16, orL, orL.w - v, orL.w);
+    if (hasPack && iHudPackOff[5] >= 0) BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[5], iHudSpan0[5], iHudSpan1[5], orL.x, orL.y, orL.w, orL.h, orL.w - v, orL.w);
+    else BlitHud16(aFb16, iRenderW, iRenderH, orL, orL.w - v, orL.w);
     v = orR.w * iHudOr[1] / (100 * 256);
-    if (hasPack && iHudPackOff[6] >= 0) BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[6], iHudSpan0[6], iHudSpan1[6], orR.x, orR.y, orR.w, orR.h, 0, v);
-    else BlitHud16(aFb16, orR, 0, v);
+    if (hasPack && iHudPackOff[6] >= 0) BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[6], iHudSpan0[6], iHudSpan1[6], orR.x, orR.y, orR.w, orR.h, 0, v);
+    else BlitHud16(aFb16, iRenderW, iRenderH, orR, 0, v);
     v = im[1].w * iHudLife[0] / (100 * 256);
-    if (hasPack && iHudPackOff[1] >= 0) BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[1], iHudSpan0[1], iHudSpan1[1], im[1].x, im[1].y, im[1].w, im[1].h, im[1].w - v, im[1].w);
-    else BlitHud16(aFb16, im[1], im[1].w - v, im[1].w);
+    if (hasPack && iHudPackOff[1] >= 0) BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[1], iHudSpan0[1], iHudSpan1[1], im[1].x, im[1].y, im[1].w, im[1].h, im[1].w - v, im[1].w);
+    else BlitHud16(aFb16, iRenderW, iRenderH, im[1], im[1].w - v, im[1].w);
     v = im[2].w * iHudLife[1] / (100 * 256);
-    if (hasPack && iHudPackOff[2] >= 0) BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[2], iHudSpan0[2], iHudSpan1[2], im[2].x, im[2].y, im[2].w, im[2].h, 0, v);
-    else BlitHud16(aFb16, im[2], 0, v);
+    if (hasPack && iHudPackOff[2] >= 0) BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[2], iHudSpan0[2], iHudSpan1[2], im[2].x, im[2].y, im[2].w, im[2].h, 0, v);
+    else BlitHud16(aFb16, iRenderW, iRenderH, im[2], 0, v);
     v = im[3].w * iHudRage[0] / (100 * 256);
-    if (hasPack && iHudPackOff[3] >= 0) BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[3], iHudSpan0[3], iHudSpan1[3], im[3].x, im[3].y, im[3].w, im[3].h, 0, v);
-    else BlitHud16(aFb16, im[3], 0, v);
+    if (hasPack && iHudPackOff[3] >= 0) BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[3], iHudSpan0[3], iHudSpan1[3], im[3].x, im[3].y, im[3].w, im[3].h, 0, v);
+    else BlitHud16(aFb16, iRenderW, iRenderH, im[3], 0, v);
     v = im[4].w * iHudRage[1] / (100 * 256);
-    if (hasPack && iHudPackOff[4] >= 0) BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[4], iHudSpan0[4], iHudSpan1[4], im[4].x, im[4].y, im[4].w, im[4].h, im[4].w - v, im[4].w);
-    else BlitHud16(aFb16, im[4], im[4].w - v, im[4].w);
+    if (hasPack && iHudPackOff[4] >= 0) BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[4], iHudSpan0[4], iHudSpan1[4], im[4].x, im[4].y, im[4].w, im[4].h, im[4].w - v, im[4].w);
+    else BlitHud16(aFb16, iRenderW, iRenderH, im[4], im[4].w - v, im[4].w);
 
     if (!iBF.mCfg.infinite && iHudCount > 8)
         {
+        THudImg dotRed, dotYel;
         dotRed.x = iHudTab[7].x; dotRed.y = iHudTab[7].y; dotRed.w = iHudTab[7].w; dotRed.h = iHudTab[7].h; dotRed.px = iHudTab[7].px;
         dotYel.x = iHudTab[8].x; dotYel.y = iHudTab[8].y; dotYel.w = iHudTab[8].w; dotYel.h = iHudTab[8].h; dotYel.px = iHudTab[8].px;
         for (TInt p = 0; p < 2; ++p)
@@ -5781,11 +6397,12 @@ void CBruceContainer::DrawHud16(TUint16* aFb16)
                 {
                 const TInt di = (iBF.mWins[p] > k) ? 8 : 7;
                 const TInt dy = 32 * 2 / 3;
-                const TInt dx = ((p ? 280 + 20 * k : 185 - 20 * k) * 2) / 3;
+                const TInt dx320 = ((p ? 280 + 20 * k : 185 - 20 * k) * 2) / 3;
+                const TInt dx = isPort ? (p ? (137 + 12 * k) : (92 - 12 * k)) : dx320;
                 if (hasPack && iHudPackOff[di] >= 0)
-                    BlitHud16PackedSpan(aFb16, iHudPack + iHudPackOff[di], iHudSpan0[di], iHudSpan1[di], dx, dy, iHudTab[di].w, iHudTab[di].h, 0, iHudTab[di].w);
+                    BlitHud16PackedSpan(aFb16, iRenderW, iRenderH, iHudPack + iHudPackOff[di], iHudSpan0[di], iHudSpan1[di], dx, dy, iHudTab[di].w, iHudTab[di].h, 0, iHudTab[di].w);
                 else
-                    { THudImg d = (di == 8) ? dotYel : dotRed; d.y = dy; d.x = dx; BlitHud16(aFb16, d, 0, d.w); }
+                    { THudImg d = (di == 8) ? dotYel : dotRed; d.y = dy; d.x = dx; BlitHud16(aFb16, iRenderW, iRenderH, d, 0, d.w); }
                 }
         }
     // Dynamic 3-slot single-word packed HUD cache for P1/P2 nameplates (slots 0,1) and clock (slot 2) -> 1 LDR/px!
@@ -5808,6 +6425,12 @@ void CBruceContainer::DrawHud16(TUint16* aFb16)
             { imd.x = iHudTab[id].x; imd.y = iHudTab[id].y; imd.w = iHudTab[id].w; imd.h = iHudTab[id].h; imd.px = iHudTab[id].px; ok = ETrue; }
         else ok = HudImage(iHud, id, imd);
         if (!ok) continue;
+        if (isPort)
+            {
+            if (sl == 0)      imd.x = 5;
+            else if (sl == 1) imd.x = iRenderW - imd.w - 5;
+            else              imd.x = (iRenderW - imd.w) >> 1;
+            }
         if (hasDyn && imd.h <= 48 && (imd.w * imd.h) <= KHudDynMaxPx)
             {
             TUint32* pk = iHudDynPack + sl * KHudDynMaxPx;
@@ -5839,12 +6462,12 @@ void CBruceContainer::DrawHud16(TUint16* aFb16)
             for (TInt y = 0; y < imd.h; ++y)
                 {
                 TInt x0 = iHudDynSpan0[sl][y], x1 = iHudDynSpan1[sl][y];
-                if (x0 < x1) BlitHudRow16Fast(aFb16, pk + y * imd.w, imd.x, imd.y + y, x0, x1);
+                if (x0 < x1) BlitHudRow16Fast(aFb16, iRenderW, iRenderH, pk + y * imd.w, imd.x, imd.y + y, x0, x1);
                 }
             }
         else
             {
-            BlitHud16(aFb16, imd, 0, imd.w);
+            BlitHud16(aFb16, iRenderW, iRenderH, imd, 0, imd.w);
             }
         }
     DrawTexts16(aFb16);
@@ -5853,74 +6476,193 @@ void CBruceContainer::DrawHud16(TUint16* aFb16)
 void CBruceContainer::Present16(TUint8* aDst, TInt aMode, TInt aPitch)
     {
     const TUint16* src = (const TUint16*)iFb;
-    TInt maxH = Rect().Height();
-    if (maxH <= 0 || maxH > 240) maxH = 240;
+    const TBool is32 = (aMode == EColor16MU || aMode == EColor16MA || aMode == EColor16MAP);
+    const TInt dstH = (iDispH > 0) ? iDispH : iRenderH;
+    const TInt dstW = (iDispW > 0) ? iDispW : iRenderW;
+
+    if (iBlitMode == EBlit1to1)
+        {
+        TInt maxH = dstH;
+        if (maxH > iRenderH) maxH = iRenderH;
+        if (aMode == EColor64K)
+            {
+            TInt maxW = aPitch >> 1;
+            if (maxW > iRenderW) maxW = iRenderW;
+            if (aPitch == iRenderW * 2 && maxW == iRenderW)
+                {
+                Mem::Copy(aDst, src, iRenderW * maxH * 2);
+                }
+            else
+                {
+                for (TInt y = 0; y < maxH; ++y)
+                    {
+                    Mem::Copy(aDst + y * aPitch, src, maxW * 2);
+                    src += iRenderW;
+                    }
+                }
+            }
+        else if (is32)
+            {
+            TInt maxW = aPitch >> 2;
+            if (maxW > iRenderW) maxW = iRenderW;
+#ifdef BL_HAS_ARMV6_PRESENT16
+            if (aMode == EColor16MU && aPitch == iRenderW * 4 && maxW == iRenderW && maxH > 0 && ((iRenderW & 7) == 0) &&
+                ((((unsigned long)aDst) & 3u) == 0u) && ((((unsigned long)src) & 3u) == 0u))
+                {
+                BlitFrame565To16MU_ARM((TUint32*)aDst, src, (maxH * iRenderW) >> 3);
+                return;
+                }
+#endif
+            InitLut565();
+            const TUint32* lo = g_lut565;
+            const TUint32* hi = g_lut565 + 256;
+            const TInt quads = maxW >> 2;
+            for (TInt y = 0; y < maxH; ++y)
+                {
+                TUint32* d = (TUint32*)(aDst + y * aPitch);
+                TInt x = 0;
+#ifdef BL_HAS_ARMV6_PRESENT16
+                if (aMode == EColor16MU && quads > 0 && ((((unsigned long)d) & 3u) == 0u) && ((((unsigned long)src) & 3u) == 0u))
+                    {
+                    BlitRow565To16MU_ARM(d, src, quads);
+                    x = quads << 2;
+                    d += x;
+                    }
+                else
+#endif
+                    {
+                    const TUint32* s32 = (const TUint32*)src;
+                    for (TInt i = 0; i < quads; ++i)
+                        {
+                        TUint32 p0 = s32[0], p1 = s32[1];
+                        s32 += 2;
+                        d[0] = lo[p0 & 255u] | hi[(p0 >> 8) & 255u];
+                        d[1] = lo[(p0 >> 16) & 255u] | hi[p0 >> 24];
+                        d[2] = lo[p1 & 255u] | hi[(p1 >> 8) & 255u];
+                        d[3] = lo[(p1 >> 16) & 255u] | hi[p1 >> 24];
+                        d += 4;
+                        }
+                    x = quads << 2;
+                    }
+                for (; x < maxW; ++x)
+                    {
+                    TUint32 c = src[x];
+                    *d++ = lo[c & 255u] | hi[c >> 8];
+                    }
+                src += iRenderW;
+                }
+            }
+        return;
+        }
+
+    if (iBlitMode == EBlit2x)
+        {
+        const TInt srcH = iRenderH, srcW = iRenderW;
+        if (is32)
+            {
+            TInt maxSW = (aPitch >> 2) >> 1;
+            if (maxSW > srcW) maxSW = srcW;
+            const TInt pairs = maxSW >> 1;
+#ifdef BL_HAS_ARMV6_PRESENT16
+            const TBool canArm = (pairs > 0 && ((((unsigned long)aDst) & 3u) == 0u) && ((aPitch & 3) == 0) && ((((unsigned long)src) & 3u) == 0u));
+            if (canArm)
+                {
+                for (TInt y = 0; y < srcH; ++y)
+                    {
+                    TUint32* d0 = (TUint32*)(aDst + (y * 2) * aPitch);
+                    TUint32* d1 = (TUint32*)(aDst + (y * 2 + 1) * aPitch);
+                    BlitRow565To16MU_2x_ARM(d0, d1, src + y * srcW, pairs);
+                    if (maxSW & 1)
+                        {
+                        TUint32 p = Unpack565(src[y * srcW + maxSW - 1]);
+                        d0[(maxSW - 1) * 2] = p; d0[(maxSW - 1) * 2 + 1] = p;
+                        d1[(maxSW - 1) * 2] = p; d1[(maxSW - 1) * 2 + 1] = p;
+                        }
+                    }
+                return;
+                }
+#endif
+            InitLut565();
+            const TUint32* lo = g_lut565;
+            const TUint32* hi = g_lut565 + 256;
+            for (TInt y = 0; y < srcH; ++y)
+                {
+                TUint32* d0 = (TUint32*)(aDst + (y * 2) * aPitch);
+                TUint32* d1 = (TUint32*)(aDst + (y * 2 + 1) * aPitch);
+                const TUint16* s = src + y * srcW;
+                for (TInt x = 0; x < maxSW; ++x)
+                    {
+                    TUint32 c = s[x];
+                    TUint32 p = lo[c & 255u] | hi[c >> 8];
+                    d0[0] = p; d0[1] = p; d0 += 2;
+                    d1[0] = p; d1[1] = p; d1 += 2;
+                    }
+                }
+            }
+        else if (aMode == EColor64K)
+            {
+            TInt maxSW = (aPitch >> 1) >> 1;
+            if (maxSW > srcW) maxSW = srcW;
+            const TBool aligned = ((((unsigned long)aDst) & 3u) == 0u) && ((aPitch & 3) == 0);
+            for (TInt y = 0; y < srcH; ++y)
+                {
+                const TUint16* s = src + y * srcW;
+                if (aligned)
+                    {
+                    TUint32* d0 = (TUint32*)(aDst + (y * 2) * aPitch);
+                    TUint32* d1 = (TUint32*)(aDst + (y * 2 + 1) * aPitch);
+                    for (TInt x = 0; x < maxSW; ++x)
+                        {
+                        TUint32 c = s[x];
+                        TUint32 cc = c | (c << 16);
+                        d0[x] = cc; d1[x] = cc;
+                        }
+                    }
+                else
+                    {
+                    TUint16* d0 = (TUint16*)(aDst + (y * 2) * aPitch);
+                    TUint16* d1 = (TUint16*)(aDst + (y * 2 + 1) * aPitch);
+                    for (TInt x = 0; x < maxSW; ++x)
+                        {
+                        TUint16 c = s[x];
+                        d0[x * 2] = c; d0[x * 2 + 1] = c;
+                        d1[x * 2] = c; d1[x * 2 + 1] = c;
+                        }
+                    }
+                }
+            }
+        return;
+        }
+
+    // EBlitLut: zero-division precomputed xMap/yMap upscale for any screen geometry
+    if (!iBlitXMap || !iBlitYMap) return;
     if (aMode == EColor64K)
         {
         TInt maxW = aPitch >> 1;
-        if (maxW > 320) maxW = 320;
-        if (aPitch == 320 * 2 && maxW == 320)
+        if (maxW > dstW) maxW = dstW;
+        for (TInt y = 0; y < dstH; ++y)
             {
-            Mem::Copy(aDst, src, 320 * maxH * 2);
-            }
-        else
-            {
-            for (TInt y = 0; y < maxH; ++y)
-                {
-                Mem::Copy(aDst + y * aPitch, src, maxW * 2);
-                src += 320;
-                }
+            const TUint16* srow = src + (TInt)iBlitYMap[y] * iRenderW;
+            TUint16* d = (TUint16*)(aDst + y * aPitch);
+            for (TInt x = 0; x < maxW; ++x) d[x] = srow[iBlitXMap[x]];
             }
         }
-    else if (aMode == EColor16MU || aMode == EColor16MA)
+    else if (is32)
         {
-        TInt maxW = aPitch >> 2;
-        if (maxW > 320) maxW = 320;
-#ifdef BL_HAS_ARMV6_PRESENT16
-        if (aMode == EColor16MU && aPitch == 320 * 4 && maxW == 320 && maxH > 0 &&
-            ((((unsigned long)aDst) & 3u) == 0u) && ((((unsigned long)src) & 3u) == 0u))
-            {
-            BlitFrame565To16MU_ARM((TUint32*)aDst, src, maxH * 40);
-            return;
-            }
-#endif
         InitLut565();
         const TUint32* lo = g_lut565;
         const TUint32* hi = g_lut565 + 256;
-        const TInt quads = maxW >> 2;
-        for (TInt y = 0; y < maxH; ++y)
+        TInt maxW = aPitch >> 2;
+        if (maxW > dstW) maxW = dstW;
+        for (TInt y = 0; y < dstH; ++y)
             {
+            const TUint16* srow = src + (TInt)iBlitYMap[y] * iRenderW;
             TUint32* d = (TUint32*)(aDst + y * aPitch);
-            TInt x = 0;
-#ifdef BL_HAS_ARMV6_PRESENT16
-            if (aMode == EColor16MU && quads > 0 && ((((unsigned long)d) & 3u) == 0u) && ((((unsigned long)src) & 3u) == 0u))
+            for (TInt x = 0; x < maxW; ++x)
                 {
-                BlitRow565To16MU_ARM(d, src, quads);
-                x = quads << 2;
-                d += x;
+                TUint32 c = srow[iBlitXMap[x]];
+                d[x] = lo[c & 255u] | hi[c >> 8];
                 }
-            else
-#endif
-                {
-                const TUint32* s32 = (const TUint32*)src;
-                for (TInt i = 0; i < quads; ++i)
-                    {
-                    TUint32 p0 = s32[0], p1 = s32[1];
-                    s32 += 2;
-                    d[0] = lo[p0 & 255u] | hi[(p0 >> 8) & 255u];
-                    d[1] = lo[(p0 >> 16) & 255u] | hi[p0 >> 24];
-                    d[2] = lo[p1 & 255u] | hi[(p1 >> 8) & 255u];
-                    d[3] = lo[(p1 >> 16) & 255u] | hi[p1 >> 24];
-                    d += 4;
-                    }
-                x = quads << 2;
-                }
-            for (; x < maxW; ++x)
-                {
-                TUint32 c = src[x];
-                *d++ = lo[c & 255u] | hi[c >> 8];
-                }
-            src += 320;
             }
         }
     }

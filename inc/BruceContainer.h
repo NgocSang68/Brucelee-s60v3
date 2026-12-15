@@ -27,7 +27,10 @@ public:
     TKeyResponse OfferKeyEventL(const TKeyEvent& aKeyEvent, TEventCode aType);
     void SetPaused(TBool aPaused);
     void AdjustMasterVolume(TInt aDelta);
+    void HandleScreenResize(const TRect& aRect);
 private:
+    void ConfigureScreen(const TRect& aRect);
+    void RebuildHudPack();
     void ConstructL(const TRect& aRect);
     void Draw(const TRect& aRect) const;
     static TInt TickCb(TAny* aPtr);
@@ -154,9 +157,19 @@ private:
     TBool         iQuitRequested;
     TBool         iExiting;
 
-    // 320x240 display, depth, static scene cache, and pause snapshot buffers
-    TUint32*      iFb;            // 320x240 XRGB active render target
-    TUint16*      iZb;            // 320x240 depth buffer
+    // Auto-Fit Screen Engine: physical display (iDispW x iDispH) vs internal 76,800-px render buffer (320x240 or 240x320)
+    enum TBlitMode { EBlit1to1 = 0, EBlit2x = 1, EBlitLut = 2 };
+    TInt          iDispW;
+    TInt          iDispH;
+    TInt          iRenderW;
+    TInt          iRenderH;
+    TBlitMode     iBlitMode;
+    TUint16*      iBlitXMap;      // precomputed xMap[iDispW] for EBlitLut (0 div during Present!)
+    TUint16*      iBlitYMap;      // precomputed yMap[iDispH] for EBlitLut
+
+    // 76,800-pixel (320x240 landscape or 240x320 portrait) render, depth, static scene cache, and pause snapshot buffers
+    TUint32*      iFb;            // iRenderW x iRenderH active render target (XRGB or 16-bit RGB565 in lower half)
+    TUint16*      iZb;            // iRenderW x iRenderH depth buffer
     TUint32*      iBgFb;          // static arena color cache (bit-exact when camera is steady)
     TUint16*      iBgZb;          // static arena depth cache
     TUint32*      iPauseFb;       // frozen 3D fight frame shown behind translucent Pause UI
@@ -264,6 +277,10 @@ private:
     TInt16        iHudSpan1[9][64];
     TUint32*      iHudPack;       // single-word packed (a5<<16)|rgb565 for hud[0..8] (1 LDR/px -> 2x faster DrawHud16!)
     TInt          iHudPackOff[10];// start offset in iHudPack per sprite 0..8 (-1 if unavailable)
+    TInt          iHudDrawX[9];   // display-adapted X/W for hud[0..8] (exact 1:1 on 320x240, 3/4 scaled on 240x320)
+    TInt          iHudDrawW[9];
+    TUint32*      iHudScaled32;   // 32-bit scaled hud[0..6] when iRenderW != 320 (NULL on 320x240 -> 0 RAM!)
+    TInt          iHudScaled32Off[9];
     enum { KHudDynMaxPx = 2560 };
     TInt          iHudDynId[3];   // cached sprite index for dynamic DrawHud16 slots: 0=P1 name, 1=P2 name, 2=clock
     TUint32*      iHudDynPack;    // 3 x KHudDynMaxPx single-word packed (a5<<16)|rgb565 (~30 KB)

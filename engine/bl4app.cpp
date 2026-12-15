@@ -938,6 +938,9 @@ static void draw_label(BLApp* a, float x, float y, float w, float h, const char*
     if (valign != 0 && a->cv && a->cv->fonts && fontId >= 0 && fontId < a->cv->fonts->count && a->cv->fonts->fonts[fontId]) {
         int pad = (effect == BLTXT_BIGSTROKE) ? 3 : ((effect == BLTXT_STROKE || effect == BLTXT_SHADOW) ? 2 : 0);
         int singleH = a->cv->fonts->fonts[fontId]->metHeight + pad * 2;
+        if (a->cv->dispW < a->cv->dispH && a->cv->scaleY > 0.0f) {
+            singleH = (int)((float)singleH * (a->cv->textScaleY / a->cv->scaleY) + 0.5f);
+        }
         // Stabilize single-line baseline across side-by-side text & numeric columns (e.g. "Máu còn lại" vs "100 %")
         if (th > 0 && th <= singleH + 8) useH = singleH;
     }
@@ -958,23 +961,25 @@ static int paginate_text_slice(const BLApp* a, const char* text, int fontId, int
         s = upBuf;
     }
     static BLTextChunk ch[256];
+    int layW = boxW, layH = boxH;
+    if (a && a->cv) BLC_TextLayoutBox(a->cv, boxW, boxH, &layW, &layH);
     int nCh = 0, tw = 0, th = 0, d1 = 0, d2 = 0;
     if (!a || !a->cv || !a->cv->fonts ||
-        !BLText_Layout(a->cv->fonts, fontId, s, boxW, 2048, align, effect,
+        !BLText_Layout(a->cv->fonts, fontId, s, layW, 2048, align, effect,
                        1.0f, 1.0f, 1.0f, 1.0f, ch, 256, &nCh, &tw, &th, &d1, &d2) || nCh <= 0) {
         if (outSlice && outCap > 0) s_cpy(outSlice, (const char*)s, outCap);
         return 1;
     }
-    // Fits completely inside boxH on a single page -> zero split needed!
-    if (th <= boxH) {
+    // Fits completely inside layH on a single page -> zero split needed!
+    if (th <= layH) {
         if (outSlice && outCap > 0) s_cpy(outSlice, (const char*)s, outCap);
         return 1;
     }
 
     int pad = (effect == BLTXT_BIGSTROKE) ? 3 : ((effect == BLTXT_STROKE || effect == BLTXT_SHADOW) ? 2 : 0);
     // Reserve clean bottom strip for "1/2" + blinking arrow on tall multi-page boxes
-    int maxPageH = (boxH > 90) ? (boxH - 18) : (boxH - 2);
-    if (maxPageH < 20) maxPageH = boxH;
+    int maxPageH = (layH > 90) ? (layH - 22) : (layH - 2);
+    if (maxPageH < 20) maxPageH = layH;
 
     const unsigned char* pageBeg[16];
     const unsigned char* pageEnd[16];
@@ -1049,7 +1054,9 @@ static int draw_paged_textbox(BLApp* a, float x, float y, float w, float h, cons
                    255, 235, 90, 240);
         if (curP + 1 < totalPages) {
             int blink = ((a->nowMs / 350u) & 1u) ? 255 : 110;
-            draw_picture(a, "bl_gui_page_16x16", x + w - 18.0f, y + h - 16.0f, 16.0f, 16.0f, false, 0, 0, 0, 0, blink);
+            bool isP = (a->cv && a->cv->dispW < a->cv->dispH);
+            draw_picture(a, "bl_gui_page_16x16", x + w - (isP ? 28.0f : 18.0f), y + h - 16.0f,
+                         isP ? 28.0f : 16.0f, 16.0f, isP, 0, 0, 0, 0, blink);
         }
     }
     return totalPages;
@@ -1061,11 +1068,47 @@ static void draw_blmenu(BLApp* a, float x, float y, float w, float h,
     if (count <= 0) return;
     unsigned el = a->nowMs - a->screenT0;
     float progress = (el >= 420u) ? 1.0f : ((float)el / 420.0f);
+    const bool isPort = (a->cv && a->cv->dispW < a->cv->dispH);
 
-    const BLFont* f = (a->cv->fonts && fontId >= 0 && fontId < a->cv->fonts->count) ? a->cv->fonts->fonts[fontId] : 0;
+    int useFont = fontId;
+    if (isPort && a->cv->fonts && useFont > 0) {
+        // Step font down uniformly if any localized label (VI/ID/EN) would clip or wrap on 240px width
+        while (useFont > 0) {
+            const BLFont* tf = (useFont < a->cv->fonts->count) ? a->cv->fonts->fonts[useFont] : 0;
+            int oneLineH = tf ? (int)((float)(tf->metHeight + 8) * (a->cv->textScaleY / a->cv->scaleY) + 0.5f) : 26;
+            bool fits = true;
+            float maxTextW = w - borderOff - 58.0f;
+            if (maxTextW < 80.0f) maxTextW = 80.0f;
+            for (int i = 0; i < count; ++i) {
+                unsigned char up[128];
+                BLText_Utf8ToUpper((const unsigned char*)labels[i], up, (int)sizeof(up));
+                int tw = 0, th = 0;
+                BLC_MeasureTextCached(a->cv, useFont, (const char*)up, (int)w, oneLineH * 2 + 8, BLTXT_LEFT, BLTXT_SHADOW, 0, &tw, &th);
+                if ((float)tw > maxTextW || th > oneLineH + 5) { fits = false; break; }
+            }
+            if (fits) break;
+            useFont--;
+        }
+    }
+
+    const BLFont* f = (a->cv->fonts && useFont >= 0 && useFont < a->cv->fonts->count) ? a->cv->fonts->fonts[useFont] : 0;
     int fontH = f ? f->metHeight : 30;
-    float optH = (float)(fontH + 4);
+    if (isPort && a->cv->scaleY > 0.0f) {
+        fontH = (int)((float)fontH * (a->cv->textScaleY / a->cv->scaleY) + 0.5f);
+        if (fontH < 14) fontH = 14;
+    }
+    float optH = (float)(fontH + (isPort ? 7 : 4));
     if (count * optH > h && count > 0) optH = h / (float)count;
+    float baseY = 0.0f;
+    if (isPort && count <= 2 && (float)count * optH < h) {
+        // Keep 1-2 item confirmation menus compact and vertically balanced like 320x240
+        float maxStep = (float)(fontH + 12);
+        if (optH < maxStep) {
+            optH = h / (float)count;
+            if (optH > maxStep) optH = maxStep;
+        }
+        baseY = (h - (float)count * optH) * 0.35f;
+    }
 
     BLGuiImg icoOff, icoOn;
     bool hasOff = BLGT_Get(a->tex, "bl_gui_circle_button_off", &icoOff);
@@ -1073,11 +1116,12 @@ static void draw_blmenu(BLApp* a, float x, float y, float w, float h,
 
     BLC_PushSection(a->cv, x, y, w, h + 16.0f);
     for (int i = 0; i < count; ++i) {
-        float oy = (float)i * optH;
+        float oy = baseY + (float)i * optH;
         unsigned char up[128];
         BLText_Utf8ToUpper((const unsigned char*)labels[i], up, (int)sizeof(up));
+        int boxH = isPort ? (int)(optH + 4.0f) : (fontH + 2);
         int tw = 0, th = 0;
-        BLC_MeasureTextCached(a->cv, fontId, (const char*)up, (int)w, fontH + 2, BLTXT_LEFT, BLTXT_SHADOW, 0, &tw, &th);
+        BLC_MeasureTextCached(a->cv, useFont, (const char*)up, (int)w, boxH, BLTXT_LEFT, BLTXT_SHADOW, 0, &tw, &th);
 
         float t = (1.0f - progress) * 3.0f - (float)i / (float)count;
         if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
@@ -1085,22 +1129,34 @@ static void draw_blmenu(BLApp* a, float x, float y, float w, float h,
 
         bool isSel = (i == selected) && focused;
         const BLGuiImg* ico = isSel ? (hasOn ? &icoOn : 0) : (hasOff ? &icoOff : 0);
-        float iconW = ico ? (float)ico->w : 32.0f;
-        float iconH = ico ? (float)ico->h : 32.0f;
-        if (iconH > optH + 6.0f) { float sc = (optH + 6.0f) / iconH; iconW *= sc; iconH *= sc; }
+        float iconW, iconH;
+        if (isPort) {
+            // Keep menu bullet circle 1:1 round in display pixels!
+            float iconDisp = optH * a->cv->scaleY * 0.80f;
+            if (iconDisp > 22.0f) iconDisp = 22.0f;
+            if (iconDisp < 14.0f) iconDisp = 14.0f;
+            iconW = iconDisp / a->cv->scaleX;
+            iconH = iconDisp / a->cv->scaleY;
+        } else {
+            iconW = ico ? (float)ico->w : 32.0f;
+            iconH = ico ? (float)ico->h : 32.0f;
+            if (iconH > optH + 6.0f) { float sc = (optH + 6.0f) / iconH; iconW *= sc; iconH *= sc; }
+        }
 
+        float gap = isPort ? 10.0f : 14.0f;
         float tx = w - ((float)tw + borderOff) * k + (1.0f - k) * (iconW + 16.0f);
-        if (tx < iconW + 14.0f) tx = iconW + 14.0f;
+        if (tx < iconW + gap) tx = iconW + gap;
         int cr = 255, cg = 255, cb = isSel ? 0 : 255;
 
         if (ico) {
-            float ix = tx - 14.0f - iconW * 0.5f;
+            float ix = tx - gap - iconW * (isPort ? 0.82f : 0.5f);
+            if (ix < 0.0f) ix = 0.0f;
             float iy = oy + optH * 0.5f - iconH * 0.5f;
             BLC_DrawSprite(a->cv, ico, ix, iy, iconW, iconH, 0, 0, ico->w, ico->h, cr, cg, cb, 255, true);
         }
 
         float ty = oy + (optH - (float)th) * 0.5f;
-        BLC_DrawTextBox(a->cv, fontId, (const char*)up, tx, ty, (int)w, fontH + 2,
+        BLC_DrawTextBox(a->cv, useFont, (const char*)up, tx, ty, (int)w, boxH,
                         BLTXT_LEFT, BLTXT_SHADOW, 0, cr, cg, cb, 255, 0, 0);
 
         if (underline) {
@@ -1120,21 +1176,35 @@ static void draw_picture(BLApp* a, const char* texStem, float x, float y, float 
     float dh = h > 0.0f ? h : (float)srcH;
     float dx = x, dy = y;
     if (maintainAspect && srcW > 0 && srcH > 0) {
-        float scX = dw / (float)srcW, scY = dh / (float)srcH;
-        float sc = scX < scY ? scX : scY;
-        float nw = (float)srcW * sc, nh = (float)srcH * sc;
-        dx += (dw - nw) * 0.5f;
-        dy += (dh - nh) * 0.5f;
-        dw = nw; dh = nh;
+        if (a->cv && a->cv->dispW < a->cv->dispH && a->cv->scaleX > 0.0f && a->cv->scaleY > 0.0f) {
+            // Preserve true 1:1 display pixel aspect ratio on portrait (where scaleX != scaleY)
+            float boxDispW = dw * a->cv->scaleX;
+            float boxDispH = dh * a->cv->scaleY;
+            float scX = boxDispW / (float)srcW, scY = boxDispH / (float)srcH;
+            float sc = scX < scY ? scX : scY;
+            float nw = ((float)srcW * sc) / a->cv->scaleX;
+            float nh = ((float)srcH * sc) / a->cv->scaleY;
+            dx += (dw - nw) * 0.5f;
+            dy += (dh - nh) * 0.5f;
+            dw = nw; dh = nh;
+        } else {
+            float scX = dw / (float)srcW, scY = dh / (float)srcH;
+            float sc = scX < scY ? scX : scY;
+            float nw = (float)srcW * sc, nh = (float)srcH * sc;
+            dx += (dw - nw) * 0.5f;
+            dy += (dh - nh) * 0.5f;
+            dw = nw; dh = nh;
+        }
     }
     BLC_DrawSprite(a->cv, &img, dx, dy, dw, dh, sx, sy, srcW, srcH, 255, 255, 255, alpha, true);
 }
 
 static void draw_border_rect(BLApp* a, float x, float y, float w, float h, int r, int g, int b, int alpha) {
-    BLC_DrawRect(a->cv, x, y, w, 2, r, g, b, alpha);
-    BLC_DrawRect(a->cv, x, y + h - 2, w, 2, r, g, b, alpha);
-    BLC_DrawRect(a->cv, x, y, 2, h, r, g, b, alpha);
-    BLC_DrawRect(a->cv, x + w - 2, y, 2, h, r, g, b, alpha);
+    float bh = (a->cv && a->cv->dispW < a->cv->dispH) ? 1.0f : 2.0f;
+    BLC_DrawRect(a->cv, x, y, w, bh, r, g, b, alpha);
+    BLC_DrawRect(a->cv, x, y + h - bh, w, bh, r, g, b, alpha);
+    BLC_DrawRect(a->cv, x, y, 2.0f, h, r, g, b, alpha);
+    BLC_DrawRect(a->cv, x + w - 2.0f, y, 2.0f, h, r, g, b, alpha);
 }
 
 static void draw_sliderbar(BLApp* a, float x, float y, float w, float h, float val01, bool focused) {
@@ -1156,6 +1226,20 @@ static void draw_dock(BLApp* a, float x, float y, float w, float h,
                       int count, int selected, float itemW, float itemH, float sep,
                       int srcW, int srcH) {
     BLC_PushSection(a->cv, x, y, w, h);
+    const bool isPort = (a->cv && a->cv->dispW < a->cv->dispH && a->cv->scaleX > 0.0f && a->cv->scaleY > 0.0f);
+    float baseW = itemW, baseH = itemH;
+    if (isPort && srcW > 0 && srcH > 0) {
+        // Keep exact true pixel aspect ratio of thumbnails on portrait!
+        float dispW = itemW * a->cv->scaleX;
+        float dispH = dispW * (float)srcH / (float)srcW;
+        float maxDispH = (h - 6.0f) * a->cv->scaleY;
+        if (maxDispH > 8.0f && dispH > maxDispH) {
+            dispH = maxDispH;
+            dispW = dispH * (float)srcW / (float)srcH;
+        }
+        baseW = dispW / a->cv->scaleX;
+        baseH = dispH / a->cv->scaleY;
+    }
     float cx = w * 0.5f;
     for (int dist = 4; dist >= 0; --dist) {
         for (int side = -1; side <= 1; side += 2) {
@@ -1165,8 +1249,8 @@ static void draw_dock(BLApp* a, float x, float y, float w, float h,
             if (idx < 0 || idx >= count) continue;
             float sc = (dist == 0) ? 1.0f : (dist == 1 ? 0.78f : (dist == 2 ? 0.62f : 0.48f));
             int alpha = (dist == 0) ? 255 : (dist == 1 ? 210 : (dist == 2 ? 150 : 90));
-            float iw = itemW * sc, ih = itemH * sc;
-            float step = itemW * 0.72f + sep;
+            float iw = baseW * sc, ih = baseH * sc;
+            float step = baseW * 0.78f + sep;
             float px = cx + (float)off * step - iw * 0.5f;
             float py = (h - ih) * 0.5f;
             bool unl = (!unlockedMask || unlockedMask[idx] != 0);
@@ -1179,18 +1263,32 @@ static void draw_dock(BLApp* a, float x, float y, float w, float h,
             }
             if (dist == 0) {
                 int br = unl ? 255 : 255, bg = unl ? 255 : 90, bb = unl ? 0 : 90;
-                BLC_DrawRect(a->cv, px - 2, py - 2, iw + 4, 2, br, bg, bb, 255);
-                BLC_DrawRect(a->cv, px - 2, py + ih, iw + 4, 2, br, bg, bb, 255);
-                BLC_DrawRect(a->cv, px - 2, py - 2, 2, ih + 4, br, bg, bb, 255);
-                BLC_DrawRect(a->cv, px + iw, py - 2, 2, ih + 4, br, bg, bb, 255);
+                draw_border_rect(a, px - 2.0f, py - (isPort ? 1.0f : 2.0f),
+                                 iw + 4.0f, ih + (isPort ? 2.0f : 4.0f), br, bg, bb, 255);
             }
         }
     }
     BLC_PopSection(a->cv);
 }
 
+static void draw_bg_cover(BLApp* a, const char* texStem, int sx, int sy, int sw, int sh) {
+    BLGuiImg img;
+    if (!texStem || !texStem[0] || !BLGT_Get(a->tex, texStem, &img)) return;
+    if (a->cv && a->cv->dispW < a->cv->dispH) {
+        BLC_DrawSpriteCover(a->cv, &img, sx, sy, sw, sh, 255, false);
+    } else {
+        int srcW = sw > 0 ? sw : img.w;
+        int srcH = sh > 0 ? sh : img.h;
+        BLC_DrawSprite(a->cv, &img, 0.0f, 0.0f, 480.0f, 320.0f, sx, sy, srcW, srcH, 255, 255, 255, 255, false);
+    }
+}
+
 static void draw_back_hint(BLApp* a) {
-    draw_picture(a, "bl_gui_back_button_stand", 2.0f, 270.0f, 48.0f, 48.0f, false, 8, 8, 48, 48, 255);
+    if (a->cv && a->cv->dispW < a->cv->dispH) {
+        draw_picture(a, "bl_gui_back_button_stand", 4.0f, 286.0f, 60.0f, 30.0f, true, 8, 8, 48, 48, 255);
+    } else {
+        draw_picture(a, "bl_gui_back_button_stand", 2.0f, 270.0f, 48.0f, 48.0f, false, 8, 8, 48, 48, 255);
+    }
 }
 
 // ============================================================================
@@ -1219,7 +1317,11 @@ static int measure_text0(const BLCanvas* cv, const char* s) {
     int mn[2], mx[2];
     BLFont_GetTextExtents(cv->fonts->fonts[0], beg, end, 0, 0, mn, mx);
     int w = mx[0] - mn[0];
-    return w > 4 ? w : 8;
+    if (w <= 4) w = 8;
+    if (cv->dispW < cv->dispH && cv->scaleX > 0.0f && cv->textScaleX > 0.0f) {
+        w = (int)((float)w * (cv->textScaleX / cv->scaleX) + 0.99f);
+    }
+    return w;
 }
 
 void BLApp_DrawKeySeq(BLCanvas* cv, const BLProfile* prof, const char* puaSeq, int hasHold, int chiBars,
@@ -1294,11 +1396,13 @@ void BLApp_DrawKeySeq(BLCanvas* cv, const BLProfile* prof, const char* puaSeq, i
     if (nTok <= 0) return;
 
     // Pick spacing tier so 8-icon rows (e.g. 2hitcomboa) and remapped multi-char keys never overflow w
+    const bool isPort = (cv->dispW < cv->dispH);
     static const float KPadX[3]   = { 6.0f, 3.0f, 1.5f };
     static const float KMinW[3]   = { 22.0f, 18.0f, 15.0f };
     static const float KGap[3]    = { 4.0f, 2.0f, 1.0f };
     static const float KGrpGap[3] = { 10.0f, 6.0f, 3.0f };
     static const float KChiW[3]   = { 20.0f, 17.0f, 14.0f };
+    static const float KChiWP[3]  = { 24.0f, 21.0f, 18.0f };
 
     float widths[28];
     float totW = 0.0f;
@@ -1310,9 +1414,10 @@ void BLApp_DrawKeySeq(BLCanvas* cv, const BLProfile* prof, const char* puaSeq, i
             float iw = 0.0f;
             if (toks[i].kind == KT_KEY) {
                 iw = (float)toks[i].tw + KPadX[tier] * 2.0f;
-                if (iw < KMinW[tier]) iw = KMinW[tier];
+                float mw = isPort ? (KMinW[tier] + 4.0f) : KMinW[tier];
+                if (iw < mw) iw = mw;
             } else if (toks[i].kind == KT_CHI) {
-                iw = KChiW[tier];
+                iw = isPort ? KChiWP[tier] : KChiW[tier];
             } else if (toks[i].kind == KT_TEXT) {
                 iw = (float)toks[i].tw + 4.0f;
             } else if (toks[i].kind == KT_SEP) {
@@ -1332,14 +1437,15 @@ void BLApp_DrawKeySeq(BLCanvas* cv, const BLProfile* prof, const char* puaSeq, i
     else if (align == BLTXT_CENTER) cx = x + (w - totW) * 0.5f;
     if (cx < x) cx = x;
 
-    float pillH = 24.0f;
+    float pillH = isPort ? 18.0f : 24.0f;
     if (pillH > h - 2.0f) pillH = h - 2.0f;
-    if (pillH < 16.0f) pillH = 16.0f;
+    if (pillH < 14.0f) pillH = 14.0f;
     float py = y + (h - pillH) * 0.5f;
 
     BLC_PushSection(cv, x, y, w, h);
     float rx = cx - x;
     float ry = py - y;
+    float bhLine = isPort ? 1.0f : 1.5f;
     for (int i = 0; i < nTok; ++i) {
         float iw = widths[i];
         if (toks[i].kind == KT_KEY) {
@@ -1350,28 +1456,30 @@ void BLApp_DrawKeySeq(BLCanvas* cv, const BLProfile* prof, const char* puaSeq, i
             else if (act == BLACT_KICK)  { fr = 148; fg = 98;  fb = 14;  br = 255; bg = 220; bb = 72;  }
 
             BLC_DrawRect(cv, rx, ry, iw, pillH, fr, fg, fb, 240);
-            BLC_DrawRect(cv, rx, ry, iw, 1.5f, br, bg, bb, 255);
-            BLC_DrawRect(cv, rx, ry + pillH - 1.5f, iw, 1.5f, br, bg, bb, 255);
-            BLC_DrawRect(cv, rx, ry, 1.5f, pillH, br, bg, bb, 255);
-            BLC_DrawRect(cv, rx + iw - 1.5f, ry, 1.5f, pillH, br, bg, bb, 255);
+            BLC_DrawRect(cv, rx, ry, iw, bhLine, br, bg, bb, 255);
+            BLC_DrawRect(cv, rx, ry + pillH - bhLine, iw, bhLine, br, bg, bb, 255);
+            BLC_DrawRect(cv, rx, ry, 2.0f, pillH, br, bg, bb, 255);
+            BLC_DrawRect(cv, rx + iw - 2.0f, ry, 2.0f, pillH, br, bg, bb, 255);
 
             // Subtle gold directional edge bar so UP/DOWN/LEFT/RIGHT are unmistakable even when remapped
-            if (act == BLACT_UP)         BLC_DrawRect(cv, rx + 3.0f, ry, iw - 6.0f, 3.0f, 255, 235, 80, 255);
-            else if (act == BLACT_DOWN)  BLC_DrawRect(cv, rx + 3.0f, ry + pillH - 3.0f, iw - 6.0f, 3.0f, 255, 235, 80, 255);
-            else if (act == BLACT_LEFT)  BLC_DrawRect(cv, rx, ry + 3.0f, 3.0f, pillH - 6.0f, 255, 235, 80, 255);
-            else if (act == BLACT_RIGHT) BLC_DrawRect(cv, rx + iw - 3.0f, ry + 3.0f, 3.0f, pillH - 6.0f, 255, 235, 80, 255);
+            float dbar = isPort ? 2.0f : 3.0f;
+            if (act == BLACT_UP)         BLC_DrawRect(cv, rx + 3.0f, ry, iw - 6.0f, dbar, 255, 235, 80, 255);
+            else if (act == BLACT_DOWN)  BLC_DrawRect(cv, rx + 3.0f, ry + pillH - dbar, iw - 6.0f, dbar, 255, 235, 80, 255);
+            else if (act == BLACT_LEFT)  BLC_DrawRect(cv, rx, ry + 2.0f, 3.0f, pillH - 4.0f, 255, 235, 80, 255);
+            else if (act == BLACT_RIGHT) BLC_DrawRect(cv, rx + iw - 3.0f, ry + 2.0f, 3.0f, pillH - 4.0f, 255, 235, 80, 255);
 
-            float tyOff = (toks[i].txt[0] == '*' && toks[i].txt[1] == 0) ? 4.0f : 2.0f;
+            float tyOff = isPort ? ((toks[i].txt[0] == '*' && toks[i].txt[1] == 0) ? 2.5f : 1.0f)
+                                 : ((toks[i].txt[0] == '*' && toks[i].txt[1] == 0) ? 4.0f : 2.0f);
             BLC_DrawTextBox(cv, 0, toks[i].txt, rx, ry + tyOff, (int)(iw + 0.5f), (int)(pillH + 0.5f),
                             BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 255, 255, 255, 0, 0);
         } else if (toks[i].kind == KT_CHI) {
             BLC_DrawTextBox(cv, 0, "\356\200\210", rx, ry + 1.0f, (int)(iw + 2.0f), (int)(pillH + 2.0f),
                             BLTXT_CENTER, BLTXT_NONE, 0, 255, 255, 255, 255, 0, 0);
         } else if (toks[i].kind == KT_TEXT) {
-            BLC_DrawTextBox(cv, 0, toks[i].txt, rx, ry + 2.0f, (int)(iw + 2.0f), (int)(pillH + 0.5f),
+            BLC_DrawTextBox(cv, 0, toks[i].txt, rx, ry + (isPort ? 1.0f : 2.0f), (int)(iw + 2.0f), (int)(pillH + 0.5f),
                             BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 225, 90, 255, 0, 0);
         } else if (toks[i].kind == KT_SEP) {
-            BLC_DrawTextBox(cv, 0, toks[i].txt, rx, ry + 2.0f, (int)(iw + 1.0f), (int)(pillH + 0.5f),
+            BLC_DrawTextBox(cv, 0, toks[i].txt, rx, ry + (isPort ? 1.0f : 2.0f), (int)(iw + 1.0f), (int)(pillH + 0.5f),
                             BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 225, 90, 255, 0, 0);
         }
         rx += iw;
@@ -2170,7 +2278,8 @@ void BLApp_OnKey(BLApp* a, BLNavKey key) {
             const BLStoryChapter& ch = KStoryChapters[s->chapter % BL_STORY_NCHAPTERS];
             const BLStoryEvent& ev = KStoryEvents[ch.evStart + (s->curEvent >= 0 ? s->curEvent : 0)];
             const BLStorySub& sub = KStorySubs[ev.subStart + s->curSub];
-            int totalPages = paginate_text_slice(a, tr(a, sub.textKey), 0, 440, 62, BLTXT_CENTER, BLTXT_SHADOW, true, 0, 0, 0);
+            bool isP = (a->cv && a->cv->dispW < a->cv->dispH);
+            int totalPages = paginate_text_slice(a, tr(a, sub.textKey), 0, 440, isP ? 100 : 62, BLTXT_CENTER, BLTXT_SHADOW, true, 0, 0, 0);
 
             if (key == BLKEY_LEFT) {
                 if (a->pageIdx > 0) { a->pageIdx--; play_sfx(a, SFX_MOVE); }
@@ -2301,7 +2410,8 @@ void BLApp_OnKey(BLApp* a, BLNavKey key) {
         }
 
         case BLSCR_STYLE_HELP: {
-            int totalPages = paginate_text_slice(a, tr(a, "style_editor_help"), 0, 340, 140, BLTXT_CENTER, BLTXT_SHADOW, true, 0, 0, 0);
+            bool isP = (a->cv && a->cv->dispW < a->cv->dispH);
+            int totalPages = paginate_text_slice(a, tr(a, "style_editor_help"), 0, isP ? 404 : 340, isP ? 186 : 140, BLTXT_CENTER, BLTXT_SHADOW, true, 0, 0, 0);
             if (key == BLKEY_LEFT && a->pageIdx > 0) { a->pageIdx--; play_sfx(a, SFX_MOVE); }
             else if (key == BLKEY_OK || key == BLKEY_RIGHT) {
                 if (a->pageIdx + 1 < totalPages) { a->pageIdx++; play_sfx(a, SFX_MOVE); }
@@ -2826,10 +2936,12 @@ void BLApp_OnKey(BLApp* a, BLNavKey key) {
         }
 
         case BLSCR_FIGHTER_GALLERY_SELECT: {
-            // 5x2 grid of 10 unique fighters (fightergalleryselect.ui)
+            // 5x2 grid on landscape (fightergalleryselect.ui); symmetrical 2x5 grid on portrait
+            const bool isP = (a->cv && a->cv->dispW < a->cv->dispH);
             if (key == BLKEY_LEFT)       { a->sel = (a->sel + BL_NUM_PROFILES - 1) % BL_NUM_PROFILES; play_sfx(a, SFX_MOVE); }
             else if (key == BLKEY_RIGHT) { a->sel = (a->sel + 1) % BL_NUM_PROFILES; play_sfx(a, SFX_MOVE); }
-            else if (key == BLKEY_UP || key == BLKEY_DOWN) { a->sel = (a->sel + 5) % BL_NUM_PROFILES; play_sfx(a, SFX_MOVE); }
+            else if (key == BLKEY_UP)    { a->sel = (a->sel + BL_NUM_PROFILES - (isP ? 2 : 5)) % BL_NUM_PROFILES; play_sfx(a, SFX_MOVE); }
+            else if (key == BLKEY_DOWN)  { a->sel = (a->sel + (isP ? 2 : 5)) % BL_NUM_PROFILES; play_sfx(a, SFX_MOVE); }
             else if (key == BLKEY_BACK) {
                 play_sfx(a, SFX_BACK);
                 goto_screen(a, a->fromStoryProfile ? BLSCR_STORY_PROFILE : BLSCR_PLAYER_PROFILE, a->fromStoryProfile ? 4 : 3);
@@ -2846,7 +2958,8 @@ void BLApp_OnKey(BLApp* a, BLNavKey key) {
 
         case BLSCR_FIGHTER_GALLERY: {
             const BLUniqueProfile& up = KUniqueProfiles[a->sel % BL_NUM_PROFILES];
-            int totalPages = paginate_text_slice(a, tr(a, up.profileTextKey), 0, 230, 200, BLTXT_LEFT, BLTXT_SHADOW, false, 0, 0, 0);
+            bool isP = (a->cv && a->cv->dispW < a->cv->dispH);
+            int totalPages = paginate_text_slice(a, tr(a, up.profileTextKey), 0, isP ? 440 : 230, isP ? 136 : 200, BLTXT_LEFT, BLTXT_SHADOW, false, 0, 0, 0);
             if (key == BLKEY_UP || key == BLKEY_LEFT) {
                 if (a->pageIdx > 0) { a->pageIdx--; play_sfx(a, SFX_MOVE); }
             } else if (key == BLKEY_DOWN || key == BLKEY_RIGHT || key == BLKEY_OK) {
@@ -2892,7 +3005,8 @@ void BLApp_OnKey(BLApp* a, BLNavKey key) {
         }
 
         case BLSCR_ABOUT: {
-            int totalPages = paginate_text_slice(a, tr(a, "disclaimer"), 0, 420, 170, BLTXT_CENTER, BLTXT_SHADOW, false, 0, 0, 0);
+            bool isP = (a->cv && a->cv->dispW < a->cv->dispH);
+            int totalPages = paginate_text_slice(a, tr(a, "disclaimer"), 0, isP ? 432 : 420, isP ? 194 : 170, BLTXT_CENTER, BLTXT_SHADOW, false, 0, 0, 0);
             if (key == BLKEY_UP || key == BLKEY_LEFT) {
                 if (a->pageIdx > 0) { a->pageIdx--; play_sfx(a, SFX_MOVE); }
             } else if (key == BLKEY_DOWN || key == BLKEY_RIGHT || key == BLKEY_OK) {
@@ -2936,9 +3050,7 @@ static void render_logo(BLApp* a, const char* texName) {
 static void render_story_map_layer(BLApp* a, bool showLabelsAndHints) {
     const BLStorySlot* sl = active_slot_c(a);
     const BLStoryChapter& ch = KStoryChapters[sl->chapter % BL_STORY_NCHAPTERS];
-
-    // Authentic Hong Kong map background: bl_gui_backgrond_map (CStoryModeMap @ 0x179218)
-    draw_picture(a, "bl_gui_backgrond_map", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+    const bool isPort = (a->cv && a->cv->dispW < a->cv->dispH);
 
     static const char* const KIconOff[5] = {
         "bl_storymap_story_off", "bl_storymap_versus_off", "bl_storymap_tournament_off",
@@ -2948,6 +3060,57 @@ static void render_story_map_layer(BLApp* a, bool showLabelsAndHints) {
         "bl_storymap_story_on", "bl_storymap_versus_on", "bl_storymap_tournament_on",
         "bl_storymap_survival_on", "bl_storymap_timeattack_on"
     };
+
+    if (isPort) {
+        // Exact full-screen Hong Kong Story Map matching 320x240 layout: full-bleed map, crisp 1:1 round event pins,
+        // chapter title top-left, Level/XP + square Bruce portrait + underlined event title bottom-right!
+        draw_picture(a, "bl_gui_backgrond_map", 0.0f, 0.0f, 480.0f, 320.0f, false, 0, 0, 480, 320, 255);
+
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < ch.evCount; ++i) {
+                if (!story_is_event_available(sl, sl->chapter, i)) continue;
+                bool isSel = (i == a->storyMapSel);
+                if ((pass == 0 && isSel) || (pass == 1 && !isSel)) continue;
+                const BLStoryEvent& ev = KStoryEvents[ch.evStart + i];
+                int et = ev.type < 5 ? ev.type : 1;
+                const char* ico = isSel ? KIconOn[et] : KIconOff[et];
+                float dispSz = isSel ? 38.0f : 28.0f;
+                float sw = dispSz / a->cv->scaleX;
+                float sh = dispSz / a->cv->scaleY;
+                float mx = (float)ev.mapX;
+                float my = (float)ev.mapY;
+                draw_picture(a, ico, mx - sw * 0.5f, my - sh * 0.5f, sw, sh, true, 0, 0, 0, 0, isSel ? 255 : 200);
+            }
+        }
+        if (!showLabelsAndHints) return;
+
+        draw_bllabel_fx(a, 0, 5, 440, 40, tr(a, ch.titleKey), 1, BLTXT_LEFT, 16.0f, true, BLTXT_SHADOW, 255, 255, 255, 255);
+
+        if (a->storyMapSel == ch.evCount) {
+            draw_bllabel_fx(a, 16, 272, 362, 36, tr(a, "player_profile"), 1, BLTXT_RIGHT, 12.0f, true, BLTXT_SHADOW, 255, 255, 0, 255);
+        } else if (a->storyMapSel >= 0 && a->storyMapSel < ch.evCount) {
+            const BLStoryEvent& curEv = KStoryEvents[ch.evStart + a->storyMapSel];
+            draw_bllabel_fx(a, 16, 272, 362, 36, tr(a, curEv.titleKey), 1, BLTXT_RIGHT, 12.0f, true, BLTXT_SHADOW, 255, 255, 0, 255);
+        }
+
+        // Level & XP directly above square Bruce Face profile button bottom-right (exact storymap.ui layout!)
+        char lbuf[32], ebuf[32];
+        fmt_d(lbuf, (int)sizeof(lbuf), tr(a, "level_x"), (int)sl->level);
+        put_s(put_i(ebuf, sl->exp), " XP");
+        draw_label(a, 344, 218, 130, 18, lbuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+        draw_label(a, 344, 236, 130, 18, ebuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+        draw_picture(a, "bl_brucelee_kimono_icon", 386, 260, 84, 42, true, 0, 0, 70, 70, 255);
+        if (a->storyMapSel == ch.evCount) {
+            draw_border_rect(a, 384, 259, 88, 44, 255, 255, 0, 255);
+        } else {
+            draw_border_rect(a, 386, 260, 84, 42, 255, 255, 0, 140);
+        }
+        draw_back_hint(a);
+        return;
+    }
+
+    // Authentic Hong Kong map background: bl_gui_backgrond_map (CStoryModeMap @ 0x179218)
+    draw_picture(a, "bl_gui_backgrond_map", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
 
     // Draw unselected available events first, then selected event on top
     for (int pass = 0; pass < 2; ++pass) {
@@ -2993,8 +3156,10 @@ static void render_story_map_layer(BLApp* a, bool showLabelsAndHints) {
 
 static void draw_ngocsang_dragon_title(BLCanvas* cv) {
     if (!cv || !cv->fb) return;
-    const int dx0 = 8, dy0 = 4;
     const int sw = BL_NGOCSANG_W, sh = BL_NGOCSANG_H;
+    const int isPort = (cv->dispW < cv->dispH);
+    const int dx0 = isPort ? 6 : 8;
+    const int dy0 = isPort ? 5 : 4;
     const int stride = cv->dispW;
     const BLCRect& cl = cv->clip[cv->depth];
 
@@ -3053,39 +3218,56 @@ void BLApp_Render(BLApp* a) {
 
         case BLSCR_TITLE: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 96);
-            draw_picture(a, "bl_gui_logo_big", 0, 12, 480, 244, true, 0, 65, 341, 191, 255);
+            BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 88);
             int blink = ((a->nowMs / 450u) & 1u) ? 255 : 140;
-            draw_label(a, 0, 270, 480, 40, tr(a, "touch_screen"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, blink);
+            if (cv->dispW < cv->dispH) {
+                draw_picture(a, "bl_gui_logo_big", 16, 46, 448, 176, true, 0, 65, 341, 191, 255);
+                draw_label(a, 16, 252, 448, 40, tr(a, "touch_screen"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, blink);
+            } else {
+                draw_picture(a, "bl_gui_logo_big", 0, 12, 480, 244, true, 0, 65, 341, 191, 255);
+                draw_label(a, 0, 270, 480, 40, tr(a, "touch_screen"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, blink);
+            }
             return;
         }
 
         case BLSCR_MAINMENU: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            float lx = 25, ly = 180, lw = 256, lh = 128;
-            ui_widget_rect(a, "mainmenu", "logo", &lx, &ly, &lw, &lh);
-            draw_picture(a, "bl_gui_logo_little", lx, ly, lw, lh, true, 0, 0, 0, 0, 255);
-
-            // Replace MAIN MENU title with authentic BRUCE LEE distressed-block "NGỌC SANG" (no underline)
-            draw_ngocsang_dragon_title(cv);
-
-            float mx = 130, my = 50, mw = 350, mh = 220;
-            ui_widget_rect(a, "mainmenu", "menu", &mx, &my, &mw, &mh);
             const char* opts[6] = { tr(a,"play"), tr(a,"player_profile"), tr(a,"settings"), tr(a,"credits"), tr(a,"about"), tr(a,"quit") };
-            draw_blmenu(a, mx, my, mw, mh, opts, 6, a->sel, 2, 24.0f, true, true);
+            if (cv->dispW < cv->dispH) {
+                // Exact 320x240 visual composition on 240x320: NGOC SANG top-left, Dragon logo bottom-left,
+                // right-aligned menu with underlines flush to right screen edge over the iconic black ink brushstroke!
+                draw_ngocsang_dragon_title(cv);
+                draw_picture(a, "bl_gui_logo_little", 10, 226, 304, 86, true, 0, 0, 0, 0, 255);
+                draw_blmenu(a, 16, 46, 464, 178, opts, 6, a->sel, 2, 20.0f, true, true);
+            } else {
+                // Replace MAIN MENU title with authentic BRUCE LEE distressed-block "NGỌC SANG" (no underline)
+                draw_ngocsang_dragon_title(cv);
+                float lx = 25, ly = 180, lw = 256, lh = 128;
+                ui_widget_rect(a, "mainmenu", "logo", &lx, &ly, &lw, &lh);
+                draw_picture(a, "bl_gui_logo_little", lx, ly, lw, lh, true, 0, 0, 0, 0, 255);
+
+                float mx = 130, my = 50, mw = 350, mh = 220;
+                ui_widget_rect(a, "mainmenu", "menu", &mx, &my, &mw, &mh);
+                draw_blmenu(a, mx, my, mw, mh, opts, 6, a->sel, 2, 24.0f, true, true);
+            }
             return;
         }
 
         case BLSCR_PLAYMENU: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            float tx = 0, ty = 5, tw = 200, th = 40;
-            ui_widget_rect(a, "playmenu", "title", &tx, &ty, &tw, &th);
-            draw_bllabel(a, tx, ty, tw, th, tr(a, "play_menu"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-
-            float mx = 80, my = 50, mw = 400, mh = 250;
-            ui_widget_rect(a, "playmenu", "playmenu", &mx, &my, &mw, &mh);
             const char* opts[6] = { tr(a,"story_mode"), tr(a,"arcade"), tr(a,"time_attack"), tr(a,"versus"), tr(a,"survival"), tr(a,"practice_style") };
-            draw_blmenu(a, mx, my, mw, mh, opts, 6, a->sel, 2, 24.0f, true, true);
+            if (cv->dispW < cv->dispH) {
+                draw_bllabel(a, 0, 5, 380, 40, tr(a, "play_menu"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+                draw_blmenu(a, 16, 52, 464, 224, opts, 6, a->sel, 2, 20.0f, true, true);
+            } else {
+                float tx = 0, ty = 5, tw = 200, th = 40;
+                ui_widget_rect(a, "playmenu", "title", &tx, &ty, &tw, &th);
+                draw_bllabel(a, tx, ty, tw, th, tr(a, "play_menu"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+
+                float mx = 80, my = 50, mw = 400, mh = 250;
+                ui_widget_rect(a, "playmenu", "playmenu", &mx, &my, &mw, &mh);
+                draw_blmenu(a, mx, my, mw, mh, opts, 6, a->sel, 2, 24.0f, true, true);
+            }
             draw_back_hint(a);
             return;
         }
@@ -3093,46 +3275,54 @@ void BLApp_Render(BLApp* a) {
         // ---- Authentic Story Mode Screens ----
         case BLSCR_STORY_CONTINUE: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 260, 40, tr(a, "story_mode"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* opts[2] = { tr(a, "new_story"), tr(a, "continue_story") };
-            draw_blmenu(a, 80, 110, 400, 140, opts, 2, a->sel, 2, 48.0f, true, true);
+            if (cv->dispW < cv->dispH) {
+                draw_bllabel(a, 0, 5, 380, 40, tr(a, "story_mode"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+                draw_blmenu(a, 16, 110, 464, 130, opts, 2, a->sel, 2, 24.0f, true, true);
+            } else {
+                draw_bllabel(a, 0, 5, 260, 40, tr(a, "story_mode"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+                draw_blmenu(a, 80, 110, 400, 140, opts, 2, a->sel, 2, 48.0f, true, true);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STORY_NEW_SELECT: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
+            const bool isP = (cv->dispW < cv->dispH);
             draw_picture(a, "bl_textbox_tga7", 0, 30, 480, 290, false, 0, 0, 480, 290, 215);
-            draw_bllabel(a, 0, 4, 240, 36, tr(a, "new_story"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_bllabel(a, 40, 36, 440, 24, tr(a, "select_save_slot"), 0, BLTXT_RIGHT, 30.0f, true,
+            draw_bllabel(a, 0, 4, isP ? 360.0f : 240.0f, 36, tr(a, "new_story"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 16, 36, 456, 24, tr(a, "select_save_slot"), 0, BLTXT_RIGHT, isP ? 14.0f : 30.0f, true,
                          255, 255, a->storyNewFocus == 0 ? 0 : 255, 255);
-            draw_story_slots(a, 36, 66, 408, 116, a->storySlotCursor, a->storyNewFocus == 0);
+            draw_story_slots(a, isP ? 12.0f : 36.0f, 66.0f, isP ? 456.0f : 408.0f, 112.0f, a->storySlotCursor, a->storyNewFocus == 0);
 
-            draw_bllabel(a, 120, 188, 360, 24, tr(a, "difficulty_level"), 0, BLTXT_RIGHT, 30.0f, true,
+            draw_bllabel(a, 16, 184, 456, 24, tr(a, "difficulty_level"), 0, BLTXT_RIGHT, isP ? 14.0f : 30.0f, true,
                          255, 255, a->storyNewFocus == 1 ? 0 : 255, 255);
             static const char* const KDiffK[3] = { "easy", "medium", "hard" };
             for (int i = 0; i < 3; ++i) {
-                float bx = 36.0f + (float)i * 138.0f;
+                float bx = isP ? (12.0f + (float)i * 154.0f) : (36.0f + (float)i * 138.0f);
+                float bw = isP ? 148.0f : 132.0f;
                 bool isSel = (i == a->prof.newStoryDiff);
                 draw_picture(a, isSel ? "bl_gui_dificultbutton_on" : "bl_gui_dificultbutton_off",
-                             bx, 216.0f, 132.0f, 38.0f, false, 0, 0, 0, 0, a->storyNewFocus == 1 ? 255 : 170);
-                if (isSel && a->storyNewFocus == 1) draw_border_rect(a, bx, 216.0f, 132.0f, 38.0f, 255, 255, 0, 255);
-                draw_label(a, bx, 218.0f, 132.0f, 34.0f, tr(a, KDiffK[i]), 0, BLTXT_CENTER, 1, BLTXT_NONE, true, 15, 15, 15, 255);
+                             bx, 212.0f, bw, 36.0f, false, 0, 0, 0, 0, a->storyNewFocus == 1 ? 255 : 170);
+                if (isSel && a->storyNewFocus == 1) draw_border_rect(a, bx, 212.0f, bw, 36.0f, 255, 255, 0, 255);
+                draw_label(a, bx, 214.0f, bw, 32.0f, tr(a, KDiffK[i]), 0, BLTXT_CENTER, 1, BLTXT_NONE, true, 15, 15, 15, 255);
             }
             const char* fightOpt[1] = { tr(a, "fighti") };
-            draw_blmenu(a, 210, 266, 270, 48, fightOpt, 1, 0, 2, 24.0f, true, a->storyNewFocus == 2);
+            draw_blmenu(a, isP ? 120.0f : 210.0f, isP ? 258.0f : 266.0f, isP ? 360.0f : 270.0f, 46.0f, fightOpt, 1, 0, 2, 24.0f, true, a->storyNewFocus == 2);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STORY_LOAD_SELECT: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
+            const bool isP = (cv->dispW < cv->dispH);
             draw_picture(a, "bl_textbox_tga7", 0, 30, 480, 290, false, 0, 0, 480, 290, 215);
-            draw_bllabel(a, 0, 4, 280, 36, tr(a, "continue_story"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_bllabel(a, 40, 68, 440, 24, tr(a, "select_load_slot"), 0, BLTXT_RIGHT, 30.0f, true, 255, 255, 0, 255);
-            draw_story_slots(a, 36, 102, 408, 128, a->storySlotCursor, true);
+            draw_bllabel(a, 0, 4, isP ? 380.0f : 280.0f, 36, tr(a, "continue_story"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 16, 62, 456, 24, tr(a, "select_load_slot"), 0, BLTXT_RIGHT, isP ? 14.0f : 30.0f, true, 255, 255, 0, 255);
+            draw_story_slots(a, isP ? 12.0f : 36.0f, 96.0f, isP ? 456.0f : 408.0f, 126.0f, a->storySlotCursor, true);
             const char* fightOpt[1] = { tr(a, "fighti") };
-            draw_blmenu(a, 210, 262, 270, 48, fightOpt, 1, 0, 2, 24.0f, true, true);
+            draw_blmenu(a, isP ? 120.0f : 210.0f, isP ? 254.0f : 262.0f, isP ? 360.0f : 270.0f, 46.0f, fightOpt, 1, 0, 2, 24.0f, true, true);
             draw_back_hint(a);
             return;
         }
@@ -3140,18 +3330,20 @@ void BLApp_Render(BLApp* a) {
         case BLSCR_STORY_SLOT_EMPTY: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
-            draw_label(a, 40, 96, 400, 64, tr(a, "slot_is_empty"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            draw_label(a, isP ? 24.0f : 40.0f, 96, isP ? 432.0f : 400.0f, 64, tr(a, "slot_is_empty"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 130, 200, 350, 50, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 198, isP ? 400.0f : 350.0f, 50, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         case BLSCR_STORY_OVERWRITE: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
-            draw_label(a, 36, 86, 408, 72, tr(a, "overwrite_slot"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            draw_label(a, isP ? 24.0f : 36.0f, 82, isP ? 432.0f : 408.0f, 78, tr(a, "overwrite_slot"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
             const char* opts[2] = { tr(a, "no"), tr(a, "yes") };
-            draw_blmenu(a, 130, 180, 350, 96, opts, 2, a->sel, 2, 140.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 178, isP ? 400.0f : 350.0f, 96, opts, 2, a->sel, 2, isP ? 110.0f : 140.0f, true, true);
             return;
         }
 
@@ -3171,55 +3363,80 @@ void BLApp_Render(BLApp* a) {
             story_event_preview_info(ev, &scnIdx, &oppIdx);
 
             // Exact 5 event details cards (story/versus/arcade/survival/timeattack eventdetails.ui)
+            const bool isP = (cv->dispW < cv->dispH);
+            float boxX = isP ? 24.0f : 80.0f;
+            float boxW = isP ? 432.0f : 320.0f;
             float boxY = (ev.type == 3) ? 60.0f : 20.0f;
             float boxH = (ev.type == 3) ? 160.0f : 230.0f;
-            BLC_DrawRect(cv, 80, boxY, 320, boxH, 0, 0, 0, 205);
-            draw_border_rect(a, 80, boxY, 320, boxH, 255, 255, 255, 230);
+            BLC_DrawRect(cv, boxX, boxY, boxW, boxH, 0, 0, 0, 205);
+            draw_border_rect(a, boxX, boxY, boxW, boxH, 255, 255, 255, 230);
 
             if (ev.type == 0) {
-                draw_label(a, 96, 28, 288, 52, tr(a, ev.titleKey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
-                draw_label(a, 90, 86, 300, 22, tr(a, KSceneMeta[scnIdx].trName), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_picture(a, KSceneMeta[scnIdx].iconTex, 157, 114, 165, 114, false, 0, 0, 165, 114, 255);
-                draw_border_rect(a, 157, 114, 165, 114, 255, 255, 0, 255);
+                draw_label(a, boxX + 16, 28, boxW - 32, 52, tr(a, ev.titleKey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                draw_label(a, boxX + 10, 86, boxW - 20, 22, tr(a, KSceneMeta[scnIdx].trName), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                if (isP) {
+                    draw_picture(a, KSceneMeta[scnIdx].iconTex, 108, 118, 264, 92, true, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, 108, 118, 264, 92, 255, 255, 0, 255);
+                } else {
+                    draw_picture(a, KSceneMeta[scnIdx].iconTex, 157, 114, 165, 114, false, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, 157, 114, 165, 114, 255, 255, 0, 255);
+                }
             } else if (ev.type == 1) {
-                draw_label(a, 100, 34, 280, 26, tr(a, "versus"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_label(a, 90, 74, 300, 26, tr(a, "been_challenged"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
-                draw_label(a, 90, 108, 300, 26, tr(a, KCharMeta[oppIdx].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_picture(a, KCharMeta[oppIdx].iconTex, 194, 148, 91, 70, false, 0, 0, 91, 70, 255);
-                draw_border_rect(a, 194, 148, 91, 70, 255, 255, 0, 255);
+                draw_label(a, boxX + 16, 34, boxW - 32, 26, tr(a, "versus"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                draw_label(a, boxX + 10, 74, boxW - 20, 26, tr(a, "been_challenged"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                draw_label(a, boxX + 10, 108, boxW - 20, 26, tr(a, KCharMeta[oppIdx].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                if (isP) {
+                    draw_picture(a, KCharMeta[oppIdx].iconTex, 150, 146, 180, 70, true, 0, 0, 91, 70, 255);
+                    draw_border_rect(a, 150, 146, 180, 70, 255, 255, 0, 255);
+                } else {
+                    draw_picture(a, KCharMeta[oppIdx].iconTex, 194, 148, 91, 70, false, 0, 0, 91, 70, 255);
+                    draw_border_rect(a, 194, 148, 91, 70, 255, 255, 0, 255);
+                }
             } else if (ev.type == 2) {
-                draw_label(a, 100, 26, 280, 24, tr(a, "tournament"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_label(a, 90, 56, 300, 22, tr(a, "new_tournament"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
-                draw_label(a, 90, 82, 300, 24, tr(a, KSceneMeta[scnIdx].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_picture(a, KSceneMeta[scnIdx].iconTex, 157, 114, 165, 114, false, 0, 0, 165, 114, 255);
-                draw_border_rect(a, 157, 114, 165, 114, 255, 255, 0, 255);
+                draw_label(a, boxX + 16, 26, boxW - 32, 24, tr(a, "tournament"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                draw_label(a, boxX + 10, 56, boxW - 20, 22, tr(a, "new_tournament"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                draw_label(a, boxX + 10, 82, boxW - 20, 24, tr(a, KSceneMeta[scnIdx].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                if (isP) {
+                    draw_picture(a, KSceneMeta[scnIdx].iconTex, 108, 118, 264, 92, true, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, 108, 118, 264, 92, 255, 255, 0, 255);
+                } else {
+                    draw_picture(a, KSceneMeta[scnIdx].iconTex, 157, 114, 165, 114, false, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, 157, 114, 165, 114, 255, 255, 0, 255);
+                }
             } else if (ev.type == 3) {
-                draw_label(a, 100, 74, 280, 26, tr(a, "survival"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_label(a, 104, 118, 272, 74, tr(a, "surrounded_enemies"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                draw_label(a, boxX + 16, 74, boxW - 32, 26, tr(a, "survival"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                draw_label(a, boxX + 18, 118, boxW - 36, 74, tr(a, "surrounded_enemies"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
             } else {
-                draw_label(a, 100, 26, 280, 24, tr(a, "time_attack"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_label(a, 90, 52, 300, 34, tr(a, "new_time_attack"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
-                draw_label(a, 90, 88, 300, 24, tr(a, KSceneMeta[scnIdx].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                draw_picture(a, KSceneMeta[scnIdx].iconTex, 157, 116, 165, 114, false, 0, 0, 165, 114, 255);
-                draw_border_rect(a, 157, 116, 165, 114, 255, 255, 0, 255);
+                draw_label(a, boxX + 16, 26, boxW - 32, 24, tr(a, "time_attack"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                draw_label(a, boxX + 10, 52, boxW - 20, 34, tr(a, "new_time_attack"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                draw_label(a, boxX + 10, 88, boxW - 20, 24, tr(a, KSceneMeta[scnIdx].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                if (isP) {
+                    draw_picture(a, KSceneMeta[scnIdx].iconTex, 108, 118, 264, 92, true, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, 108, 118, 264, 92, 255, 255, 0, 255);
+                } else {
+                    draw_picture(a, KSceneMeta[scnIdx].iconTex, 157, 116, 165, 114, false, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, 157, 116, 165, 114, 255, 255, 0, 255);
+                }
             }
 
-            // FIGHT! button (170, 260, 140, 40)
-            BLC_DrawRect(cv, 170, 260, 140, 40, 20, 20, 20, 225);
-            draw_border_rect(a, 170, 260, 140, 40, 255, 255, 0, 255);
-            draw_label(a, 170, 262, 140, 36, tr(a, "fighti"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+            // FIGHT! button
+            float fx = isP ? 140.0f : 170.0f, fw = isP ? 200.0f : 140.0f;
+            BLC_DrawRect(cv, fx, 260, fw, 38, 20, 20, 20, 225);
+            draw_border_rect(a, fx, 260, fw, 38, 255, 255, 0, 255);
+            draw_label(a, fx, 262, fw, 34, tr(a, "fighti"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STORY_PROFILE: {
-            draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 95);
-            draw_bllabel(a, 0, 5, 300, 40, tr(a, "player_profile"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 380.0f : 300.0f, 40, tr(a, "player_profile"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* opts[5] = {
                 tr(a, "style_editor"), tr(a, "achievements"), tr(a, "statistics"), tr(a, "art"), tr(a, "fighters")
             };
-            draw_blmenu(a, 80, 62, 400, 220, opts, 5, a->sel, 2, 28.0f, true, true);
+            draw_blmenu(a, isP ? 16.0f : 80.0f, isP ? 54.0f : 62.0f, isP ? 464.0f : 400.0f, 220, opts, 5, a->sel, 2, isP ? 20.0f : 28.0f, true, true);
             draw_back_hint(a);
             return;
         }
@@ -3230,11 +3447,14 @@ void BLApp_Render(BLApp* a) {
             const BLStoryChapter& ch = KStoryChapters[sl->chapter % BL_STORY_NCHAPTERS];
             const BLStoryEvent& ev = KStoryEvents[ch.evStart + (sl->curEvent >= 0 ? sl->curEvent : 0)];
             const BLStorySub& sub = KStorySubs[ev.subStart + sl->curSub];
+            const bool isP = (cv->dispW < cv->dispH);
 
             unsigned el = a->nowMs - a->screenT0;
             float t = (el >= 750u) ? 1.0f : ((float)el / 750.0f);
             int lStart = sub.timeSec;
             int lCnt = sub.hpParam;
+            // Full-screen layered comic rendering on both 320x240 and 240x320 (zero black bars, zero box frame,
+            // preserving exact 320x240 natural aspect per layer so characters stand tall behind the bottom dialogue strip!)
             if (lStart >= 0 && lCnt > 0 && lStart + lCnt <= BL_STORY_NLAYERS) {
                 for (int i = 0; i < lCnt; ++i) {
                     const BLStoryLayer& ly = KStoryLayers[lStart + i];
@@ -3248,7 +3468,26 @@ void BLApp_Render(BLApp* a) {
                     if (la > 255) la = 255;
                     if (lc < 0) lc = 0; else if (lc > 255) lc = 255;
                     float dw, dh, px, py;
-                    if (ly.slot == 0) {
+                    if (isP) {
+                        if (ly.slot == 0) {
+                            // Full-height 320px painted scene background keeping natural ~1.78:1 proportion (zero stretch, zero bars!)
+                            dh = 512.0f * lsc * 0.64f;
+                            if (dh < 320.0f) dh = 320.0f;
+                            dw = dh * 3.555f; // dw*0.5 == dh*1.778 matching 320x240's 1024*0.667 / (512*0.75)
+                            px = lx * 480.0f - dw * 0.5f;
+                            py = lyy * 320.0f - dh * 0.5f;
+                            if (px > 0.0f) px = 0.0f;
+                            if (px + dw < 480.0f) px = 480.0f - dw;
+                            if (py > 0.0f) py = 0.0f;
+                            if (py + dh < 320.0f) py = 320.0f - dh;
+                        } else {
+                            // Large undistorted character cutout (~0.90 aspect matching 320x240's 0.889) anchored behind dialogue bar
+                            dh = 230.0f * lsc;
+                            dw = 414.0f * lsc; // dispW = 207*lsc, dispH = 230*lsc
+                            px = lx * 480.0f - dw * 0.5f;
+                            py = lyy * 320.0f - dh * 0.5f;
+                        }
+                    } else if (ly.slot == 0) {
                         dw = 1024.0f * lsc * 0.7f;
                         dh =  512.0f * lsc * 0.7f;
                         px = lx * 480.0f - 512.0f * lsc * 0.7f;
@@ -3266,9 +3505,16 @@ void BLApp_Render(BLApp* a) {
                 }
             }
             draw_picture(a, "bl_vignetteeffect", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
-            draw_picture(a, "bl_textbox_tga7", 0, 230, 480, 90, false, 0, 0, 480, 90, 238);
-            draw_paged_textbox(a, 20, 246, 440, 62, tr(a, sub.textKey), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
-                               a->pageIdx, 255, 255, 255, 255);
+            if (isP) {
+                BLC_DrawRect(cv, 0, 230, 480, 90, 0, 0, 0, 125);
+                draw_picture(a, "bl_textbox_tga7", 0, 230, 480, 90, false, 0, 0, 480, 90, 185);
+                draw_paged_textbox(a, 18, 240, 444, 72, tr(a, sub.textKey), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   a->pageIdx, 255, 255, 255, 255);
+            } else {
+                draw_picture(a, "bl_textbox_tga7", 0, 230, 480, 90, false, 0, 0, 480, 90, 238);
+                draw_paged_textbox(a, 20, 246, 440, 62, tr(a, sub.textKey), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   a->pageIdx, 255, 255, 255, 255);
+            }
             return;
         }
 
@@ -3276,135 +3522,152 @@ void BLApp_Render(BLApp* a) {
             // Exact eventsummary.ui layout (semi-transparent over live 0.5x 3D BM_REPLAY when active)
             if (!a->hasLive3dBg) BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, a->hasLive3dBg ? 120 : 155);
+            const bool isP = (cv->dispW < cv->dispH);
             const BLStorySlot* sl = active_slot_c(a);
             const BLStoryChapter& ch = KStoryChapters[sl->chapter % BL_STORY_NCHAPTERS];
             int ei = (sl->curEvent >= 0 && sl->curEvent < ch.evCount) ? sl->curEvent : 0;
             const BLStoryEvent& ev = KStoryEvents[ch.evStart + ei];
             char hdr[96], num[64];
             fmt_s(hdr, (int)sizeof(hdr), tr(a, "event_completed"), tr(a, ev.titleKey));
-            draw_bllabel(a, 0, 42, 480, 34, hdr, 1, BLTXT_LEFT, 48.0f, true, 255, 255, 0, 255);
+            draw_bllabel(a, 0, 42, 480, 34, hdr, isP ? 0 : 1, BLTXT_LEFT, isP ? 14.0f : 48.0f, true, 255, 255, 0, 255);
 
-            draw_label(a, 40, 114, 240, 24, tr(a, "event_score"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 14.0f : 40.0f, 114, isP ? 286.0f : 240.0f, 24, tr(a, "event_score"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             put_i(num, sl->eventAccScore);
-            draw_label(a, 300, 114, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 314.0f : 300.0f, 114, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
 
-            draw_label(a, 40, 142, 240, 24, tr(a, "completion_bonus"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 14.0f : 40.0f, 142, isP ? 286.0f : 240.0f, 24, tr(a, "completion_bonus"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             put_i(num, a->lastCompletionBonus);
-            draw_label(a, 300, 142, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 314.0f : 300.0f, 142, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
 
             fmt_d(hdr, (int)sizeof(hdr), tr(a, "final_experience"), sl->eventAccScore + a->lastCompletionBonus);
-            draw_bllabel(a, 0, 196, 480, 34, hdr, 1, BLTXT_LEFT, 72.0f, true, 255, 255, 0, 255);
+            draw_bllabel(a, 0, 196, 480, 34, hdr, isP ? 0 : 1, BLTXT_LEFT, isP ? 14.0f : 72.0f, true, 255, 255, 0, 255);
 
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 80, 256, 400, 48, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 80.0f, 256, isP ? 400.0f : 400.0f, 48, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         case BLSCR_LEVEL_UP: {
             // Exact levelup.ui layout
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
+            const bool isP = (cv->dispW < cv->dispH);
             BLC_DrawRect(cv, 0, 70, 480, 170, 0, 0, 0, 215);
             BLC_DrawRect(cv, 0, 70, 480, 2, 255, 255, 0, 255);
             BLC_DrawRect(cv, 0, 240, 480, 2, 255, 255, 0, 255);
-            draw_label(a, 40, 82, 400, 32, tr(a, "you_reached_level"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+            draw_label(a, 24, 82, 432, 32, tr(a, "you_reached_level"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
             char lb[32]; fmt_d(lb, (int)sizeof(lb), tr(a, "level_x"), (int)active_slot_c(a)->level);
-            draw_label(a, 40, 134, 400, 64, lb, 2, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+            draw_label(a, 24, 134, 432, 64, lb, 2, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 130, 260, 350, 50, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 258, isP ? 400.0f : 350.0f, 50, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         // ---- Practice & Style + Style Editor ----
         case BLSCR_TRAINING_ROOT: {
-            draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 80);
-            draw_bllabel(a, 0, 5, 340, 40, tr(a, "practice_style"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 420.0f : 340.0f, 40, tr(a, "practice_style"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* opts[2] = { tr(a, "training"), tr(a, "style_editor") };
-            draw_blmenu(a, 80, 114, 400, 140, opts, 2, a->sel, 2, 48.0f, true, true);
+            draw_blmenu(a, isP ? 16.0f : 80.0f, isP ? 108.0f : 114.0f, isP ? 464.0f : 400.0f, 132, opts, 2, a->sel, 2, isP ? 22.0f : 48.0f, true, true);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_TRAINING_MENU: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 340, 40, tr(a, "training"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 400.0f : 340.0f, 40, tr(a, "training"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* opts[BL_NUM_TRAININGS];
             for (int i = 0; i < BL_NUM_TRAININGS; ++i) opts[i] = tr(a, KTrainLessons[i].titleKey);
-            draw_blmenu(a, 80, 46, 400, 252, opts, BL_NUM_TRAININGS, a->sel, 1, 24.0f, true, true);
+            draw_blmenu(a, isP ? 16.0f : 80.0f, 46, isP ? 464.0f : 400.0f, isP ? 232.0f : 252.0f, opts, BL_NUM_TRAININGS, a->sel, 1, isP ? 20.0f : 24.0f, true, true);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_TRAINING_INTRO: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 170);
             const BLTrainLesson& l = KTrainLessons[a->trainLesson % BL_NUM_TRAININGS];
-            draw_bllabel(a, 0, 5, 360, 40, tr(a, l.titleKey), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 0, 255);
-            draw_picture(a, "bl_textbox_tga7", 0, 54, 480, 200, false, 0, 0, 0, 0, 230);
-            draw_paged_textbox(a, 24, 68, 432, 174, tr(a, l.explKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
+            draw_bllabel(a, 0, 5, isP ? 440.0f : 360.0f, 40, tr(a, l.titleKey), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 0, 255);
+            draw_picture(a, "bl_textbox_tga7", 0, 50, 480, 198, false, 0, 0, 0, 0, 230);
+            draw_paged_textbox(a, 24, 62, 432, 174, tr(a, l.explKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
                                a->pageIdx, 255, 255, 255, 255);
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 140, 258, 340, 50, cont, 1, 0, 2, 24.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 140.0f, 256, isP ? 400.0f : 340.0f, 48, cont, 1, 0, 2, 24.0f, true, true);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STYLE_EDITOR: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (!a->hasLive3dBg) {
-                draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+                draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
                 BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 90);
             } else {
-                BLC_DrawRect(cv, 200, 0, 280, 320, 0, 0, 0, 90);
+                BLC_DrawRect(cv, isP ? 0.0f : 200.0f, isP ? 46.0f : 0.0f, isP ? 480.0f : 280.0f, isP ? 228.0f : 320.0f, 0, 0, 0, 88);
             }
-            draw_bllabel(a, 0, 5, 320, 40, tr(a, "style_editor"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 380.0f : 320.0f, 40, tr(a, "style_editor"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             if (a->fromStoryProfile) {
                 const char* opts[5] = {
                     tr(a, "special_moves"), tr(a, "grabs"), tr(a, "end_moves"), tr(a, "reset_style"), tr(a, "help_btn")
                 };
-                draw_blmenu(a, 180, 58, 300, 215, opts, 5, a->sel, 2, 20.0f, true, true);
+                draw_blmenu(a, isP ? 16.0f : 180.0f, 56, isP ? 464.0f : 300.0f, 215, opts, 5, a->sel, 2, 20.0f, true, true);
             } else {
                 const char* opts[6] = {
                     tr(a, "special_moves"), tr(a, "grabs"), tr(a, "end_moves"), tr(a, "reset_style"), tr(a, "try_style"), tr(a, "help_btn")
                 };
-                draw_blmenu(a, 180, 52, 300, 232, opts, 6, a->sel, 1, 20.0f, true, true);
+                draw_blmenu(a, isP ? 16.0f : 180.0f, 50, isP ? 464.0f : 300.0f, 228, opts, 6, a->sel, 1, 20.0f, true, true);
             }
-            draw_picture(a, "bl_gui_helpbutton", 428, 270, 48, 48, false, 8, 8, 48, 48, 220);
+            if (isP) draw_picture(a, "bl_gui_helpbutton", 416, 286, 60, 30, true, 8, 8, 48, 48, 220);
+            else     draw_picture(a, "bl_gui_helpbutton", 428, 270, 48, 48, false, 8, 8, 48, 48, 220);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STYLE_HELP: {
-            if (!a->hasLive3dBg) draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
-            BLC_DrawRect(cv, 40, 64, 400, 184, 0, 0, 0, 215);
-            draw_border_rect(a, 40, 64, 400, 184, 255, 255, 255, 235);
-            draw_paged_textbox(a, 70, 84, 340, 140, tr(a, "style_editor_help"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
-                               a->pageIdx, 255, 255, 255, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            if (!a->hasLive3dBg) draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
+            if (isP) {
+                BLC_DrawRect(cv, 20, 48, 440, 216, 0, 0, 0, 215);
+                draw_border_rect(a, 20, 48, 440, 216, 255, 255, 255, 235);
+                draw_paged_textbox(a, 38, 62, 404, 186, tr(a, "style_editor_help"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   a->pageIdx, 255, 255, 255, 255);
+            } else {
+                BLC_DrawRect(cv, 40, 64, 400, 184, 0, 0, 0, 215);
+                draw_border_rect(a, 40, 64, 400, 184, 255, 255, 255, 235);
+                draw_paged_textbox(a, 70, 84, 340, 140, tr(a, "style_editor_help"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   a->pageIdx, 255, 255, 255, 255);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STYLE_SUBCAT: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (!a->hasLive3dBg) {
-                draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+                draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
                 BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 110);
             } else {
-                BLC_DrawRect(cv, 200, 0, 280, 320, 0, 0, 0, 95);
+                BLC_DrawRect(cv, isP ? 0.0f : 200.0f, isP ? 56.0f : 0.0f, isP ? 480.0f : 280.0f, isP ? 204.0f : 320.0f, 0, 0, 0, 90);
             }
-            draw_bllabel(a, 0, 5, 340, 40, tr(a, a->styleCat == 0 ? "special_moves" : "grabs"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 400.0f : 340.0f, 40, tr(a, a->styleCat == 0 ? "special_moves" : "grabs"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             if (a->styleCat == 0) {
                 const char* opts[4] = { tr(a,"high_punch"), tr(a,"low_punch"), tr(a,"high_kick"), tr(a,"low_kick") };
-                draw_blmenu(a, 180, 74, 300, 180, opts, 4, a->sel, 2, 24.0f, true, true);
+                draw_blmenu(a, isP ? 16.0f : 180.0f, 74, isP ? 464.0f : 300.0f, 180, opts, 4, a->sel, 2, 20.0f, true, true);
             } else {
                 const char* opts[2] = { tr(a,"grab_a"), tr(a,"grab_b") };
-                draw_blmenu(a, 180, 106, 300, 120, opts, 2, a->sel, 2, 24.0f, true, true);
+                draw_blmenu(a, isP ? 16.0f : 180.0f, 106, isP ? 464.0f : 300.0f, 120, opts, 2, a->sel, 2, 20.0f, true, true);
             }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STYLE_PICK: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (!a->hasLive3dBg) {
-                draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+                draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
                 BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 125);
             }
             int base = KStyleSlotStart[a->styleSlot];
@@ -3413,10 +3676,42 @@ void BLApp_Render(BLApp* a) {
             int unlocked = BLApp_IsStyleMoveUnlocked(a, base + a->sel);
             int equipped = (a->prof.stylePick[a->styleSlot] == a->sel);
 
-            draw_bllabel(a, 0, 5, 360, 40, tr(a, KStyleSlotTitle[a->styleSlot]), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 440.0f : 360.0f, 40, tr(a, KStyleSlotTitle[a->styleSlot]), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             if (a->stylePreviewFull) {
-                BLC_DrawRect(cv, 198, 286, 272, 28, 0, 0, 0, 165);
-                draw_label(a, 202, 288, 264, 24, unlocked ? tr(a, mv.nameKey) : "???", 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                BLC_DrawRect(cv, isP ? 76.0f : 198.0f, 286, isP ? 390.0f : 272.0f, 28, 0, 0, 0, 165);
+                draw_label(a, isP ? 80.0f : 202.0f, 288, isP ? 382.0f : 264.0f, 24, unlocked ? tr(a, mv.nameKey) : "???", 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                draw_back_hint(a);
+                return;
+            }
+            const char* icons[12];
+            unsigned char unlMask[12];
+            for (int i = 0; i < cnt && i < 12; ++i) {
+                icons[i] = KCharMeta[KStyleMoves[base + i].fighterIdx].iconTex;
+                unlMask[i] = (unsigned char)(BLApp_IsStyleMoveUnlocked(a, base + i) ? 1 : 0);
+            }
+            if (isP) {
+                if (!a->hasLive3dBg) {
+                    draw_picture(a, KCharMeta[mv.fighterIdx].vsLeftTex, 80, 32, 320, 110, true, 0, 0, 0, 0, unlocked ? 245 : 90);
+                }
+                BLC_DrawRect(cv, 14, 142, 452, 66, 0, 0, 0, 175);
+                draw_border_rect(a, 14, 142, 452, 66, 255, 255, 255, 130);
+                draw_label(a, 20, 145, 440, 22, unlocked ? tr(a, mv.nameKey) : "???", 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                           unlocked ? 255 : 170, unlocked ? 255 : 170, equipped ? 0 : 255, 255);
+                if (unlocked && (mv.seqIcons[0] || mv.chiBars > 0)) {
+                    BLApp_DrawKeySeq(cv, &a->prof, mv.seqIcons, 0, mv.chiBars, 0, 20, 168, 440, 22, BLTXT_CENTER);
+                }
+                if (equipped) {
+                    draw_label(a, 20, 190, 440, 16, tr(a, "equipped"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 120, 255, 120, 255);
+                } else if (!unlocked) {
+                    draw_label(a, 20, 190, 440, 16, tr(a, "locked_item"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 100, 100, 255);
+                } else if (a->hasLive3dBg) {
+                    const char* hideHint = (a->prof.language == BLLANG_VI)
+                        ? "L\xC3\x8AN/XU\xE1\xBB\x90NG: \xE1\xBA\xA8N GIAO DI\xE1\xBB\x86N"
+                        : (a->prof.language == BLLANG_ID ? "ATAS/BWH: SEMBUNYIKAN" : "UP/DN: HIDE UI");
+                    draw_label(a, 20, 190, 440, 16, hideHint, 0, BLTXT_CENTER, 1, BLTXT_NONE, false, 200, 225, 255, 205);
+                }
+                draw_picture(a, "bl_textbox_tga7", 0, 210, 480, 110, false, 0, 0, 480, 134, 210);
+                draw_dock(a, 14, 216, 452, 62, icons, unlMask, "bl_fighterlocked_icon", cnt, a->sel, 118.0f, 52.0f, 10.0f, 91, 70);
                 draw_back_hint(a);
                 return;
             }
@@ -3448,34 +3743,53 @@ void BLApp_Render(BLApp* a) {
                 draw_label(a, 216, 146, 254, 18, hideHint, 0, BLTXT_CENTER, 1, BLTXT_NONE, false, 200, 225, 255, 205);
             }
 
-            const char* icons[12];
-            unsigned char unlMask[12];
-            for (int i = 0; i < cnt && i < 12; ++i) {
-                icons[i] = KCharMeta[KStyleMoves[base + i].fighterIdx].iconTex;
-                unlMask[i] = (unsigned char)(BLApp_IsStyleMoveUnlocked(a, base + i) ? 1 : 0);
-            }
             draw_dock(a, 24, 194, 432, 82, icons, unlMask, "bl_fighterlocked_icon", cnt, a->sel, 84.0f, 64.0f, 8.0f, 91, 70);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_CONFIRM_RESET_STYLE: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
-            draw_label(a, 30, 74, 420, 72, tr(a, "reset_style_confirm"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 24.0f : 30.0f, 74, isP ? 432.0f : 420.0f, 76, tr(a, "reset_style_confirm"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             const char* opts[2] = { tr(a, "no"), tr(a, "yes") };
-            draw_blmenu(a, 130, 180, 350, 100, opts, 2, a->sel, 2, 140.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 180, isP ? 400.0f : 350.0f, 100, opts, 2, a->sel, 2, isP ? 110.0f : 140.0f, true, true);
             return;
         }
 
         // ---- Mode Config, Fighter/Stage Docks (with Locks), Combat Settings, Fight Preview ----
         case BLSCR_MODE_CONFIG: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             const char* titleKey = "arcade";
             if (a->mode == BLMODE_VERSUS) titleKey = "versus";
             else if (a->mode == BLMODE_SURVIVAL) titleKey = "survival";
             else if (a->mode == BLMODE_TIMEATTACK) titleKey = "time_attack";
             else if (a->mode == BLMODE_TRAINING) titleKey = "free_training";
-            draw_bllabel(a, 0, 5, 280, 40, tr(a, titleKey), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 400.0f : 280.0f, 40, tr(a, titleKey), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+
+            if (isP) {
+                // Clean open parchment layout matching 320x240: fighter thumbnails above + flush-right menu over the ink stripe
+                if (a->mode == BLMODE_VERSUS || a->mode == BLMODE_TRAINING) {
+                    draw_picture(a, KCharMeta[a->p1Char].iconTex, 38, 42, 130, 48, true, 0, 0, 91, 70, 255);
+                    draw_label(a, 8, 91, 190, 18, tr(a, KCharMeta[a->p1Char].trName), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                    draw_label(a, 204, 54, 72, 24, "VS", 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 210, 60, 255);
+                    draw_picture(a, KCharMeta[a->p2Char].iconTex, 312, 42, 130, 48, true, 0, 0, 91, 70, 255);
+                    draw_label(a, 282, 91, 190, 18, tr(a, KCharMeta[a->p2Char].trName), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                    const char* opts[5] = {
+                        tr(a, "fighti"), tr(a, "select_fighter"), tr(a, "opponent_cpu"),
+                        tr(a, "select_scenery"), tr(a, "combat_settings")
+                    };
+                    draw_blmenu(a, 16, 114, 464, 162, opts, 5, a->sel, 1, 20.0f, true, true);
+                } else {
+                    draw_picture(a, KCharMeta[a->p1Char].iconTex, 175, 42, 130, 48, true, 0, 0, 91, 70, 255);
+                    draw_label(a, 60, 91, 360, 18, tr(a, KCharMeta[a->p1Char].trName), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                    const char* opts[3] = { tr(a, "fighti"), tr(a, "select_fighter"), tr(a, "combat_settings") };
+                    draw_blmenu(a, 16, 128, 464, 136, opts, 3, a->sel, 2, 20.0f, true, true);
+                }
+                draw_back_hint(a);
+                return;
+            }
 
             draw_picture(a, KCharMeta[a->p1Char].iconTex, 14, 56, 91, 70, true, 0, 0, 91, 70, 255);
             draw_label(a, 2, 128, 116, 22, tr(a, KCharMeta[a->p1Char].trName), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
@@ -3500,56 +3814,126 @@ void BLApp_Render(BLApp* a) {
 
         case BLSCR_SELECT_FIGHTER:
         case BLSCR_SELECT_OPPONENT: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             int cur = a->sel % BL_NUM_CHARS;
             int unl = BLApp_IsFighterUnlocked(a, cur);
-            draw_bllabel(a, 0, 5, 320, 40,
+            draw_bllabel(a, 0, 5, isP ? 420.0f : 320.0f, 40,
                          a->screen == BLSCR_SELECT_FIGHTER ? tr(a, "select_fighter") : tr(a, "opponent_cpu"),
                          0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_picture(a, KCharMeta[cur].vsLeftTex, 140, 24, 200, 160, true, 0, 0, 0, 0, unl ? 245 : 70);
-            draw_picture(a, "bl_textbox_tga7", 0, 140, 480, 180, false, 0, 0, 480, 180, 225);
-            draw_label(a, 60, 148, 360, 26, unl ? tr(a, KCharMeta[cur].trName) : tr(a, "locked_item"),
-                       1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, unl ? 255 : 100, unl ? 0 : 100, 255);
             const char* icons[BL_NUM_CHARS];
             unsigned char unlMask[BL_NUM_CHARS];
             for (int i = 0; i < BL_NUM_CHARS; ++i) {
                 icons[i] = KCharMeta[i].iconTex;
                 unlMask[i] = (unsigned char)(BLApp_IsFighterUnlocked(a, i) ? 1 : 0);
             }
-            draw_dock(a, 24, 184, 432, 82, icons, unlMask, "bl_fighterlocked_icon", BL_NUM_CHARS, cur, 91.0f, 70.0f, 8.0f, 91, 70);
+            if (isP) {
+                // Large full-torso portrait anchored cleanly behind bottom dock panel (zero floating cut-off waist, matches 320x240!)
+                draw_picture(a, KCharMeta[cur].vsLeftTex, 64, 18, 352, 176, true, 0, 0, 0, 0, unl ? 250 : 75);
+                draw_picture(a, "bl_textbox_tga7", 0, 160, 480, 160, false, 0, 0, 480, 180, 225);
+                draw_label(a, 24, 168, 432, 26, unl ? tr(a, KCharMeta[cur].trName) : tr(a, "locked_item"),
+                           1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, unl ? 255 : 100, unl ? 0 : 100, 255);
+                draw_dock(a, 12, 200, 456, 74, icons, unlMask, "bl_fighterlocked_icon", BL_NUM_CHARS, cur, 132.0f, 58.0f, 10.0f, 91, 70);
+            } else {
+                draw_picture(a, KCharMeta[cur].vsLeftTex, 140, 24, 200, 160, true, 0, 0, 0, 0, unl ? 245 : 70);
+                draw_picture(a, "bl_textbox_tga7", 0, 140, 480, 180, false, 0, 0, 480, 180, 225);
+                draw_label(a, 60, 148, 360, 26, unl ? tr(a, KCharMeta[cur].trName) : tr(a, "locked_item"),
+                           1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, unl ? 255 : 100, unl ? 0 : 100, 255);
+                draw_dock(a, 24, 184, 432, 82, icons, unlMask, "bl_fighterlocked_icon", BL_NUM_CHARS, cur, 91.0f, 70.0f, 8.0f, 91, 70);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_SELECT_SCENERY: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             int cur = a->sel % BL_NUM_SCENES;
             int unl = BLApp_IsSceneryUnlocked(a, cur);
-            draw_bllabel(a, 0, 5, 320, 40, tr(a, "select_scenery"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_picture(a, "bl_textbox_tga7", 0, 105, 480, 215, false, 0, 0, 480, 215, 225);
-            draw_label(a, 60, 118, 360, 26, unl ? tr(a, KSceneMeta[cur].trName) : tr(a, "locked_item"),
-                       1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, unl ? 255 : 100, unl ? 0 : 100, 255);
+            draw_bllabel(a, 0, 5, isP ? 420.0f : 320.0f, 40, tr(a, "select_scenery"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* icons[BL_NUM_SCENES];
             unsigned char unlMask[BL_NUM_SCENES];
             for (int i = 0; i < BL_NUM_SCENES; ++i) {
                 icons[i] = KSceneMeta[i].iconTex;
                 unlMask[i] = (unsigned char)(BLApp_IsSceneryUnlocked(a, i) ? 1 : 0);
             }
-            draw_dock(a, 10, 150, 460, 118, icons, unlMask, "bl_scenelocked_icon", BL_NUM_SCENES, cur, 150.0f, 104.0f, 14.0f, 165, 114);
+            if (isP) {
+                draw_picture(a, "bl_textbox_tga7", 0, 62, 480, 258, false, 0, 0, 480, 215, 225);
+                draw_label(a, 24, 78, 432, 28, unl ? tr(a, KSceneMeta[cur].trName) : tr(a, "locked_item"),
+                           1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, unl ? 255 : 100, unl ? 0 : 100, 255);
+                draw_dock(a, 8, 120, 464, 114, icons, unlMask, "bl_scenelocked_icon", BL_NUM_SCENES, cur, 216.0f, 80.0f, 16.0f, 165, 114);
+            } else {
+                draw_picture(a, "bl_textbox_tga7", 0, 105, 480, 215, false, 0, 0, 480, 215, 225);
+                draw_label(a, 60, 118, 360, 26, unl ? tr(a, KSceneMeta[cur].trName) : tr(a, "locked_item"),
+                           1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, unl ? 255 : 100, unl ? 0 : 100, 255);
+                draw_dock(a, 10, 150, 460, 118, icons, unlMask, "bl_scenelocked_icon", BL_NUM_SCENES, cur, 150.0f, 104.0f, 14.0f, 165, 114);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_COMBAT_SETTINGS: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 320, 40, tr(a, "combat_settings"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_picture(a, "bl_textbox_tga7", 0, 80, 480, 240, false, 0, 0, 480, 240, 220);
+            draw_bllabel(a, 0, 5, isP ? 420.0f : 320.0f, 40, tr(a, "combat_settings"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_picture(a, "bl_textbox_tga7", 0, isP ? 42.0f : 80.0f, 480, isP ? 278.0f : 240.0f, false, 0, 0, 480, 240, 220);
 
             static const char* const KRndOff[4] = { "bl_gui_1_off", "bl_gui_3_off", "bl_gui_5_off", "bl_gui_7_off" };
             static const char* const KRndOn[4]  = { "bl_gui_1_on",  "bl_gui_3_on",  "bl_gui_5_on",  "bl_gui_7_on" };
             static const char* const KTimOff[4] = { "bl_gui_30_off", "bl_gui_60_off", "bl_gui_90_off", "bl_gui_inf_off" };
             static const char* const KTimOn[4]  = { "bl_gui_30_on",  "bl_gui_60_on",  "bl_gui_90_on",  "bl_gui_inf_on" };
             const char* diffLbl[3] = { tr(a, "easy"), tr(a, "medium"), tr(a, "hard") };
+
+            if (isP) {
+                if (a->mode == BLMODE_ARCADE || a->mode == BLMODE_VERSUS) {
+                    int rnd = (a->mode == BLMODE_ARCADE) ? a->prof.arcadeRounds : a->prof.versusRounds;
+                    int tm  = (a->mode == BLMODE_ARCADE) ? a->prof.arcadeTime : a->prof.versusTime;
+                    int df  = (a->mode == BLMODE_ARCADE) ? a->prof.arcadeDiff : a->prof.versusDiff;
+                    draw_bllabel(a, 0, 52, 420, 24, tr(a, "round_number"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, a->sel==0?0:255, 255);
+                    for (int i = 0; i < 4; ++i)
+                        draw_picture(a, i == rnd ? KRndOn[i] : KRndOff[i], 38.0f + i * 106.0f, 80.0f, 84.0f, 42.0f, true, 0, 0, 0, 0, 255);
+                    draw_bllabel(a, 0, 130, 420, 24, tr(a, "round_time"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, a->sel==1?0:255, 255);
+                    for (int i = 0; i < 4; ++i)
+                        draw_picture(a, i == tm ? KTimOn[i] : KTimOff[i], 38.0f + i * 106.0f, 158.0f, 84.0f, 42.0f, true, 0, 0, 0, 0, 255);
+                    draw_bllabel(a, 0, 208, 420, 24, tr(a, "difficulty_level"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, a->sel==2?0:255, 255);
+                    for (int i = 0; i < 3; ++i) {
+                        int s = (i == df);
+                        draw_label(a, 12.0f + i * 152.0f, 238.0f, 152.0f, 32.0f, diffLbl[i], 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   255, 255, s ? 0 : 255, s ? 255 : 150);
+                    }
+                } else if (a->mode == BLMODE_SURVIVAL) {
+                    int tm = a->prof.survivalTime, df = a->prof.survivalDiff;
+                    draw_bllabel(a, 0, 84, 420, 24, tr(a, "round_time"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, a->sel==0?0:255, 255);
+                    for (int i = 0; i < 4; ++i)
+                        draw_picture(a, i == tm ? KTimOn[i] : KTimOff[i], 38.0f + i * 106.0f, 114.0f, 84.0f, 42.0f, true, 0, 0, 0, 0, 255);
+                    draw_bllabel(a, 0, 174, 420, 24, tr(a, "difficulty_level"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, a->sel==1?0:255, 255);
+                    for (int i = 0; i < 3; ++i) {
+                        int s = (i == df);
+                        draw_label(a, 12.0f + i * 152.0f, 206.0f, 152.0f, 32.0f, diffLbl[i], 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   255, 255, s ? 0 : 255, s ? 255 : 150);
+                    }
+                } else if (a->mode == BLMODE_TIMEATTACK) {
+                    int df = a->prof.timeAttackDiff;
+                    draw_bllabel(a, 0, 124, 420, 24, tr(a, "difficulty_level"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, 0, 255);
+                    for (int i = 0; i < 3; ++i) {
+                        int s = (i == df);
+                        draw_label(a, 12.0f + i * 152.0f, 160.0f, 152.0f, 32.0f, diffLbl[i], 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   255, 255, s ? 0 : 255, s ? 255 : 150);
+                    }
+                } else if (a->mode == BLMODE_TRAINING) {
+                    static const char* const KTrainKeys[4] = { "train_stand", "train_attack", "train_stun", "train_fight" };
+                    draw_bllabel(a, 0, 112, 420, 24, tr(a, "opponent_cpu"), 0, BLTXT_LEFT, 14.0f, true, 255, 255, 0, 255);
+                    for (int i = 0; i < 4; ++i) {
+                        int s = (i == a->trainAiMode);
+                        float bx = (i & 1) ? 244.0f : 16.0f;
+                        float by = (i < 2) ? 148.0f : 190.0f;
+                        draw_label(a, bx, by, 220.0f, 32.0f, tr(a, KTrainKeys[i]), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                                   255, 255, s ? 0 : 255, s ? 255 : 150);
+                    }
+                }
+                draw_back_hint(a);
+                return;
+            }
 
             if (a->mode == BLMODE_ARCADE || a->mode == BLMODE_VERSUS) {
                 int rnd = (a->mode == BLMODE_ARCADE) ? a->prof.arcadeRounds : a->prof.versusRounds;
@@ -3620,7 +4004,31 @@ void BLApp_Render(BLApp* a) {
                 a->vsStage = 4; // launch match on next Update after this complete frame is presented
             }
 
-            draw_picture(a, "bl_versusscreen_background", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+            draw_bg_cover(a, "bl_versusscreen_background", 0, 0, 480, 320);
+            if (cv->dispW < cv->dispH) {
+                // Exact 320x240 VS composition on 240x320: full-width ink splash + large square full-torso fighters anchored
+                // behind the dark translucent bottom tip bar (ZERO floating cut-off busts!) + bold names over lower bodies!
+                draw_picture(a, "bl_versusscreen_stains_left",  -280.0f + 280.0f * k, 32, 280, 192, false, 0, 0, 0, 0, 255);
+                draw_picture(a, "bl_versusscreen_stains_right",  480.0f - 280.0f * k, 32, 280, 192, false, 0, 0, 0, 0, 255);
+                draw_picture(a, KCharMeta[a->p1Char].vsLeftTex,  -524.0f + 420.0f * k, 38, 432, 216, true, 0, 0, 0, 0, 255);
+                draw_picture(a, KCharMeta[a->p2Char].vsRightTex,  572.0f - 420.0f * k, 38, 432, 216, true, 0, 0, 0, 0, 255);
+                draw_picture(a, "bl_versusscreen_vstext", 148, 78, 184, 92, true, 0, 0, 0, 0, (int)(255.0f * k));
+                const char* n1 = tr(a, KCharMeta[a->p1Char].trName);
+                const char* n2 = tr(a, KCharMeta[a->p2Char].trName);
+                int f1 = 2, f2 = 2, tw1 = 0, th1 = 0, tw2 = 0, th2 = 0;
+                BLC_MeasureTextCached(cv, 2, n1, 480, 48, BLTXT_LEFT, BLTXT_SHADOW, 0, &tw1, &th1);
+                if (tw1 > 224) f1 = 1;
+                BLC_MeasureTextCached(cv, 2, n2, 480, 48, BLTXT_LEFT, BLTXT_SHADOW, 0, &tw2, &th2);
+                if (tw2 > 224) f2 = 1;
+                draw_label(a, -240.0f + 244.0f * k, 184, 232, 46, n1, f1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                draw_label(a,  476.0f - 232.0f * k, 184, 232, 46, n2, f2, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                BLC_DrawRect(cv, 0, 238, 480, 82, 0, 0, 0, 125);
+                draw_picture(a, "bl_textbox_tga7", 0, 238, 480, 82, false, 0, 0, 480, 82, 165);
+                const char* tip = a->loadingTipKey[0] ? tr(a, a->loadingTipKey) : tr(a, KSceneMeta[a->scenery].trName);
+                draw_label(a, 14, 244, 400, 70, tip, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_picture(a, "bl_gui_loading_ying_yang", 418, 282, 52, 26, true, 0, 0, 0, 0, 240);
+                return;
+            }
             draw_picture(a, "bl_versusscreen_stains_left",  -256.0f + 256.0f * k, 32, 256, 256, false, 0, 0, 0, 0, 255);
             draw_picture(a, "bl_versusscreen_stains_right",  480.0f - 256.0f * k, 32, 256, 256, false, 0, 0, 0, 0, 255);
             draw_picture(a, KCharMeta[a->p1Char].vsLeftTex,  -500.0f + 420.0f * k, 0, 384, 384, true, 0, 0, 0, 0, 255);
@@ -3638,24 +4046,31 @@ void BLApp_Render(BLApp* a) {
 
         // ---- Pause & Per-Fighter Command List ----
         case BLSCR_PAUSE: {
-            BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 175);
-            draw_bllabel(a, 0, 5, 240, 40, tr(a, "pause"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, isP ? 185 : 175);
             const char* opts[8]; int actions[8];
             int nOpt = build_pause_menu(a, opts, actions);
-            draw_blmenu(a, 40, 54, 440, 246, opts, nOpt, a->sel, nOpt > 5 ? 1 : 2, 48.0f, true, true);
+            if (isP) {
+                draw_bllabel(a, 0, 5, 360, 40, tr(a, "pause"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+                draw_blmenu(a, 16, 54, 464, 246, opts, nOpt, a->sel, nOpt > 5 ? 1 : 2, 20.0f, true, true);
+            } else {
+                draw_bllabel(a, 0, 5, 240, 40, tr(a, "pause"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+                draw_blmenu(a, 40, 54, 440, 246, opts, nOpt, a->sel, nOpt > 5 ? 1 : 2, 48.0f, true, true);
+            }
             return;
         }
 
         case BLSCR_COMMAND_LIST: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 220);
-            draw_bllabel(a, 0, 5, 240, 36, tr(a, "command_list"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 460.0f : 240.0f, 36, tr(a, "command_list"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             int p1 = (a->p1Char >= 0 && a->p1Char < BL_NUM_CHARS) ? a->p1Char : 2;
             int vis[48];
             int nVis = build_command_rows(a, vis);
             {
                 char hdr[96]; char* o = hdr;
                 o = put_s(o, tr(a, KCharMeta[p1].trName));
-                o = put_s(o, "  (");
+                o = put_s(o, " (");
                 o = put_i(o, a->scrollY + 1);
                 o = put_s(o, "-");
                 int endRow = a->scrollY + 6; if (endRow > nVis) endRow = nVis;
@@ -3663,25 +4078,37 @@ void BLApp_Render(BLApp* a) {
                 o = put_s(o, "/");
                 o = put_i(o, nVis);
                 put_s(o, ")");
-                draw_label(a, 232, 8, 236, 24, hdr, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                if (isP) draw_label(a, 14, 24, 452, 16, hdr, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                else     draw_label(a, 232, 8, 236, 24, hdr, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
             }
 
             for (int row = 0; row < 6 && a->scrollY + row < nVis; ++row) {
                 const BLCmdEntry& ce = KCmdList[vis[a->scrollY + row]];
-                float ry = 44.0f + (float)row * 38.0f;
-                draw_label(a, 14, ry + 1.0f, 198, 20, tr(a, ce.titleKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
-                if (ce.helpKey[0]) {
-                    draw_label(a, 14, ry + 20.0f, 198, 16, tr(a, ce.helpKey), 0, BLTXT_LEFT, 1, BLTXT_NONE, false, 185, 225, 255, 220);
+                float ry = (isP ? 42.0f : 44.0f) + (float)row * 38.0f;
+                if (isP) {
+                    // Stacked 2-line portrait row: full-width move title + note on top, full-width keycap sequence below!
+                    draw_label(a, 14, ry, ce.helpKey[0] ? 196.0f : 452.0f, 16, tr(a, ce.titleKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                    if (ce.helpKey[0]) {
+                        draw_label(a, 212, ry, 254, 16, tr(a, ce.helpKey), 0, BLTXT_RIGHT, 1, BLTXT_NONE, false, 185, 225, 255, 220);
+                    }
+                    BLApp_DrawKeySeq(cv, &a->prof, ce.inputs, ce.hasHold, ce.chiBars, tr(a, "hold"),
+                                     14.0f, ry + 16.0f, 452.0f, 20.0f, BLTXT_LEFT);
+                    BLC_DrawRect(cv, 14, ry + 36.5f, 452, 1, 255, 255, 255, 65);
+                } else {
+                    draw_label(a, 14, ry + 1.0f, 198, 20, tr(a, ce.titleKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                    if (ce.helpKey[0]) {
+                        draw_label(a, 14, ry + 20.0f, 198, 16, tr(a, ce.helpKey), 0, BLTXT_LEFT, 1, BLTXT_NONE, false, 185, 225, 255, 220);
+                    }
+                    // Dynamic remapped physical keycap pills matching player's Settings -> Controls!
+                    BLApp_DrawKeySeq(cv, &a->prof, ce.inputs, ce.hasHold, ce.chiBars, tr(a, "hold"),
+                                     214.0f, ry + 2.0f, 254.0f, 32.0f, BLTXT_RIGHT);
+                    BLC_DrawRect(cv, 14, ry + 36.0f, 452, 1, 255, 255, 255, 65);
                 }
-                // Dynamic remapped physical keycap pills matching player's Settings -> Controls!
-                BLApp_DrawKeySeq(cv, &a->prof, ce.inputs, ce.hasHold, ce.chiBars, tr(a, "hold"),
-                                 214.0f, ry + 2.0f, 254.0f, 32.0f, BLTXT_RIGHT);
-                BLC_DrawRect(cv, 14, ry + 36.0f, 452, 1, 255, 255, 255, 65);
             }
             {
                 const int lg = (a->prof.language >= 0 && a->prof.language < BLLANG_COUNT) ? a->prof.language : 0;
-                const char* pLbl = (lg == BLLANG_VI) ? "  \xC4\x90\xE1\xBA\xA5m:" : (lg == BLLANG_ID ? "  Pukul:" : "  Punch:");
-                const char* kLbl = (lg == BLLANG_VI) ? "   \xC4\x90\xC3\xA1:"    : (lg == BLLANG_ID ? "   Tendang:" : "   Kick:");
+                const char* pLbl = (lg == BLLANG_VI) ? " \xC4\x90\xE1\xBA\xA5m:" : (lg == BLLANG_ID ? " Pukul:" : " P:");
+                const char* kLbl = (lg == BLLANG_VI) ? " \xC4\x90\xC3\xA1:"    : (lg == BLLANG_ID ? " Tdg:" : " K:");
                 char kb[128]; char* o = kb;
                 o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_UP]));   o = put_s(o, "/");
                 o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_DOWN])); o = put_s(o, "/");
@@ -3689,40 +4116,43 @@ void BLApp_Render(BLApp* a) {
                 o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_RIGHT]));
                 o = put_s(o, pLbl); o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_PUNCH]));
                 o = put_s(o, kLbl); put_s(o, key_pill_label(a->prof.keyMap[BLACT_KICK]));
-                draw_label(a, 54, 286, 412, 24, kb, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 0, 235);
+                draw_label(a, isP ? 72.0f : 54.0f, isP ? 286.0f : 286.0f, isP ? 398.0f : 412.0f, 24, kb, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 0, 235);
             }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_CONFIRM_MAINMENU: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
             const char* qkey = (a->mode == BLMODE_STORY && a->confirmBackToMap) ? "back_to_map_confirm" : "back_to_mainmenu_confirm";
-            draw_label(a, 40, 80, 400, 68, tr(a, qkey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 24.0f : 40.0f, 80, isP ? 432.0f : 400.0f, 68, tr(a, qkey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             const char* opts[2] = { tr(a, "no"), tr(a, "yes") };
-            draw_blmenu(a, 130, 180, 350, 100, opts, 2, a->sel, 2, 140.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 180, isP ? 400.0f : 350.0f, 100, opts, 2, a->sel, 2, isP ? 110.0f : 140.0f, true, true);
             return;
         }
 
         // ---- Achievement & Unified Unlock Popups ----
         case BLSCR_ACHV_POPUP: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 70, 480, 170, 0, 0, 0, 215);
             BLC_DrawRect(cv, 0, 70, 480, 2, 255, 255, 0, 255);
             BLC_DrawRect(cv, 0, 240, 480, 2, 255, 255, 0, 255);
-            draw_label(a, 40, 80, 400, 30, tr(a, "got_an_achievement"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+            draw_label(a, 24, 80, 432, 30, tr(a, "got_an_achievement"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
             int idx = (a->achvQHead != a->achvQTail) ? a->achvQueue[a->achvQHead] : 0;
             if (idx >= 0 && idx < BL_NUM_ACHVS) {
-                draw_picture(a, KAchvs[idx].onTex, 208, 126, 64, 64, true, 0, 0, 0, 0, 255);
-                draw_label(a, 14, 200, 452, 32, tr(a, KAchvs[idx].descKey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_picture(a, KAchvs[idx].onTex, isP ? 180.0f : 208.0f, 122, isP ? 120.0f : 64.0f, 60, true, 0, 0, 0, 0, 255);
+                draw_label(a, 16, 192, 448, 42, tr(a, KAchvs[idx].descKey), isP ? 0 : 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             }
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 130, 260, 350, 50, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 258, isP ? 400.0f : 350.0f, 50, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         case BLSCR_UNLOCK_POPUP: {
             // Exact unlock.ui layout supporting all 5 CUnlocker types!
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 70, 480, 170, 0, 0, 0, 215);
             BLC_DrawRect(cv, 0, 70, 480, 2, 255, 255, 0, 255);
@@ -3733,40 +4163,46 @@ void BLApp_Render(BLApp* a) {
                 static const char* const KTitleK[5] = {
                     "move_unlocked", "art_unlocked", "fighter_unlocked", "scenery_unlocked", "profile_unlocked"
                 };
-                draw_label(a, 40, 78, 400, 30, tr(a, KTitleK[u.type % 5]), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+                draw_label(a, 24, 78, 432, 30, tr(a, KTitleK[u.type % 5]), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
                 if (u.type == BLUNL_FIGHTER && u.param >= 0 && u.param < BL_NUM_CHARS) {
-                    draw_picture(a, KCharMeta[u.param].iconTex, 194, 118, 91, 70, true, 0, 0, 91, 70, 255);
-                    draw_border_rect(a, 194, 118, 91, 70, 255, 255, 0, 255);
-                    draw_label(a, 40, 198, 400, 32, tr(a, KCharMeta[u.param].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                    float ix = isP ? 156.0f : 194.0f, iw = isP ? 168.0f : 91.0f, ih = isP ? 66.0f : 70.0f;
+                    draw_picture(a, KCharMeta[u.param].iconTex, ix, 118, iw, ih, true, 0, 0, 91, 70, 255);
+                    draw_border_rect(a, ix, 118, iw, ih, 255, 255, 0, 255);
+                    draw_label(a, 24, 196, 432, 32, tr(a, KCharMeta[u.param].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
                 } else if (u.type == BLUNL_SCENERY && u.param >= 0 && u.param < BL_NUM_SCENES) {
-                    draw_picture(a, KSceneMeta[u.param].iconTex, 174, 112, 132, 86, false, 0, 0, 165, 114, 255);
-                    draw_border_rect(a, 174, 112, 132, 86, 255, 255, 0, 255);
-                    draw_label(a, 40, 202, 400, 32, tr(a, KSceneMeta[u.param].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                    float ix = isP ? 132.0f : 174.0f, iw = isP ? 216.0f : 132.0f, ih = isP ? 76.0f : 86.0f;
+                    draw_picture(a, KSceneMeta[u.param].iconTex, ix, 114, iw, ih, isP, 0, 0, 165, 114, 255);
+                    draw_border_rect(a, ix, 114, iw, ih, 255, 255, 0, 255);
+                    draw_label(a, 24, 200, 432, 32, tr(a, KSceneMeta[u.param].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
                 } else if (u.type == BLUNL_PROFILE && u.param >= 0 && u.param < BL_NUM_PROFILES) {
-                    draw_picture(a, KUniqueProfiles[u.param].iconTex, 194, 118, 91, 70, true, 0, 0, 91, 70, 255);
-                    draw_border_rect(a, 194, 118, 91, 70, 255, 255, 0, 255);
-                    draw_label(a, 40, 198, 400, 32, tr(a, KUniqueProfiles[u.param].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                    float ix = isP ? 156.0f : 194.0f, iw = isP ? 168.0f : 91.0f, ih = isP ? 66.0f : 70.0f;
+                    draw_picture(a, KUniqueProfiles[u.param].iconTex, ix, 118, iw, ih, true, 0, 0, 91, 70, 255);
+                    draw_border_rect(a, ix, 118, iw, ih, 255, 255, 0, 255);
+                    draw_label(a, 24, 196, 432, 32, tr(a, KUniqueProfiles[u.param].trName), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
                 } else if (u.type == BLUNL_ART && u.param >= 0 && u.param < BL_NUM_ARTS) {
-                    draw_picture(a, KArtMeta[u.param].tex, 176, 114, 128, 86, false, 0, 0, 480, 320, 255);
-                    draw_border_rect(a, 176, 114, 128, 86, 255, 255, 0, 255);
-                    draw_label(a, 40, 204, 400, 30, tr(a, "art"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                    float ix = isP ? 132.0f : 176.0f, iw = isP ? 216.0f : 128.0f, ih = isP ? 76.0f : 86.0f;
+                    draw_picture(a, KArtMeta[u.param].tex, ix, 114, iw, ih, isP, 0, 0, 480, 320, 255);
+                    draw_border_rect(a, ix, 114, iw, ih, 255, 255, 0, 255);
+                    draw_label(a, 24, 200, 432, 30, tr(a, "art"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
                 } else if (u.type == BLUNL_STYLE && u.param >= 0 && u.param < BL_STYLE_MOVES) {
                     const BLStyleMove& mv = KStyleMoves[u.param];
-                    draw_picture(a, KCharMeta[mv.fighterIdx].iconTex, 194, 118, 91, 70, true, 0, 0, 91, 70, 255);
-                    draw_border_rect(a, 194, 118, 91, 70, 255, 255, 0, 255);
-                    draw_label(a, 40, 198, 400, 32, tr(a, mv.nameKey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
+                    float ix = isP ? 156.0f : 194.0f, iw = isP ? 168.0f : 91.0f, ih = isP ? 66.0f : 70.0f;
+                    draw_picture(a, KCharMeta[mv.fighterIdx].iconTex, ix, 118, iw, ih, true, 0, 0, 91, 70, 255);
+                    draw_border_rect(a, ix, 118, iw, ih, 255, 255, 0, 255);
+                    draw_label(a, 24, 196, 432, 32, tr(a, mv.nameKey), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 255, 255, 255);
                 }
             }
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 130, 260, 350, 50, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, isP ? 80.0f : 130.0f, 258, isP ? 400.0f : 350.0f, 50, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         // ---- Fight Stats (arcadereplaystats / survivalreplaystats / timeattackreplaystats) ----
         case BLSCR_FIGHT_STATS: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (!a->hasLive3dBg) BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, a->hasLive3dBg ? 115 : 145);
-            draw_bllabel(a, 0, 24, 480, 30, tr(a, "statistics"), 1, BLTXT_LEFT, 160.0f, true, 255, 255, 0, 255);
+            draw_bllabel(a, 0, 24, 480, 30, tr(a, "statistics"), 1, BLTXT_LEFT, isP ? 16.0f : 160.0f, true, 255, 255, 0, 255);
             char num[64];
 
             int storySubType = -1;
@@ -3779,43 +4215,44 @@ void BLApp_Render(BLApp* a) {
                     storySubType = KStorySubs[ev.subStart + sl->curSub].type;
             }
 
+            const float lX = isP ? 12.0f : 20.0f, lW = isP ? 290.0f : 240.0f, vX = isP ? 314.0f : 280.0f;
             if (a->mode == BLMODE_SURVIVAL) {
                 put_i(num, a->fightIdx);
-                draw_label(a, 20, 90, 240, 24, tr(a, "your_victories"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 280, 90, 120, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, lX, 90, lW, 24, tr(a, "your_victories"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, vX, 90, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
                 put_s(put_i(num, a->survivalHp), " %");
-                draw_label(a, 20, 122, 240, 24, tr(a, "health_remaining"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 280, 122, 120, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, lX, 122, lW, 24, tr(a, "health_remaining"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, vX, 122, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
             } else if (a->mode == BLMODE_TIMEATTACK) {
                 put_s(put_i(num, a->fightIdx), " / 8");
-                draw_label(a, 20, 90, 240, 24, tr(a, "wins"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 280, 90, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, lX, 90, lW, 24, tr(a, "wins"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, vX, 90, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
                 int sec = a->totalTimeMs / 1000, ms = (a->totalTimeMs % 1000) / 10;
                 char* o = put_2(num, sec / 60); o = put_s(o, ":"); o = put_2(o, sec % 60); o = put_s(o, "."); put_2(o, ms);
-                draw_label(a, 20, 122, 240, 24, tr(a, "your_time"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 280, 122, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, lX, 122, lW, 24, tr(a, "your_time"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, vX, 122, 140, 24, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
             } else if (storySubType == BSUB_SURVIVAL) {
                 // survivalreplaystats.ui
                 put_i(num, a->lastBaseScore);
-                draw_label(a, 20, 82, 260, 22, tr(a, "base_score"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 300, 82, 120, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, lX, 82, isP ? 290.0f : 260.0f, 22, tr(a, "base_score"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 82, 140, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                 put_s(put_i(num, a->lastRes.healthRemaining), " %");
-                draw_label(a, 20, 112, 260, 22, tr(a, "health_remaining"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 300, 112, 120, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, lX, 112, isP ? 290.0f : 260.0f, 22, tr(a, "health_remaining"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 112, 140, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                 put_i(num, a->lastFightScore);
-                draw_label(a, 20, 202, 260, 24, tr(a, "total_score"), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-                draw_label(a, 300, 202, 120, 24, num, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, lX, 202, isP ? 290.0f : 260.0f, 24, tr(a, "total_score"), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 202, 140, 24, num, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
             } else if (storySubType == BSUB_TIMEATTACK) {
                 // timeattackreplaystats.ui
                 put_i(num, a->lastBaseScore);
-                draw_label(a, 20, 82, 260, 22, tr(a, "base_score"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 300, 82, 120, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, lX, 82, isP ? 290.0f : 260.0f, 22, tr(a, "base_score"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 82, 140, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                 put_i(num, a->lastTimeLeftSec);
-                draw_label(a, 20, 112, 260, 22, tr(a, "time_left"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-                draw_label(a, 300, 112, 120, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, lX, 112, isP ? 290.0f : 260.0f, 22, tr(a, "time_left"), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 112, 140, 22, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                 put_i(num, a->lastFightScore);
-                draw_label(a, 20, 202, 260, 24, tr(a, "total_score"), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-                draw_label(a, 300, 202, 120, 24, num, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, lX, 202, isP ? 290.0f : 260.0f, 24, tr(a, "total_score"), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 202, 140, 24, num, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
             } else {
                 // arcadereplaystats.ui (Arcade & Story vsbattle/arcade)
                 const char* keys[6] = { "base_score", "health_remaining", "counters", "special_moves", "end_moves", "perfects" };
@@ -3823,26 +4260,27 @@ void BLApp_Render(BLApp* a) {
                                 a->lastRes.specialMoves, a->lastRes.endingMoves, a->lastRes.perfects };
                 for (int i = 0; i < 6; ++i) {
                     float ry = 66.0f + (float)i * 22.0f;
-                    draw_label(a, 0, ry, 280, 20, tr(a, keys[i]), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                    draw_label(a, isP ? 10.0f : 0.0f, ry, isP ? 292.0f : 280.0f, 20, tr(a, keys[i]), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                     if (i == 1) put_s(put_i(num, vals[i]), " %"); else put_i(num, vals[i]);
-                    draw_label(a, 300, ry, 100, 20, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                    draw_label(a, isP ? 314.0f : 300.0f, ry, 140, 20, num, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                 }
-                draw_label(a, 0, 208, 280, 24, tr(a, "total_score"), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, isP ? 10.0f : 0.0f, 208, isP ? 292.0f : 280.0f, 24, tr(a, "total_score"), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
                 put_i(num, a->mode == BLMODE_STORY ? a->lastFightScore : a->modeScore);
-                draw_label(a, 300, 208, 120, 24, num, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                draw_label(a, isP ? 314.0f : 300.0f, 208, 140, 24, num, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
             }
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 80, 254, 400, 50, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, 80.0f, 254, 400.0f, 50, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         case BLSCR_MODE_RESULTS: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (!a->hasLive3dBg) BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, a->hasLive3dBg ? 115 : 140);
             const char* tk = a->mode == BLMODE_VERSUS ? "versus" : (a->mode == BLMODE_SURVIVAL ? "survival" : (a->mode == BLMODE_TIMEATTACK ? "time_attack" : "arcade"));
             const char* topK = a->mode == BLMODE_SURVIVAL ? "top_victories" : (a->mode == BLMODE_TIMEATTACK ? "top_time" : "top_score");
             const char* curK = a->mode == BLMODE_SURVIVAL ? "your_victories" : (a->mode == BLMODE_TIMEATTACK ? "your_time" : "your_score");
-            draw_bllabel(a, 0, 28, 480, 32, tr(a, tk), 1, BLTXT_LEFT, 180.0f, true, 255, 255, 0, 255);
+            draw_bllabel(a, 0, 28, 480, 32, tr(a, tk), 1, BLTXT_LEFT, isP ? 16.0f : 180.0f, true, 255, 255, 0, 255);
             char topS[64], curS[64];
             if (a->mode == BLMODE_SURVIVAL) {
                 put_i(topS, a->prof.topSurvivalWins); put_i(curS, a->fightIdx);
@@ -3855,44 +4293,46 @@ void BLApp_Render(BLApp* a) {
             } else {
                 put_i(topS, a->prof.topArcadeScore); put_i(curS, a->modeScore);
             }
-            draw_label(a, 20, 82, 220, 34, tr(a, topK), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-            draw_label(a, 260, 82, 160, 34, topS, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-            draw_label(a, 20, 128, 220, 34, tr(a, curK), 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
-            draw_label(a, 260, 128, 160, 34, curS, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 12.0f : 20.0f, 82, isP ? 278.0f : 220.0f, 34, tr(a, topK), isP ? 0 : 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 304.0f : 260.0f, 82, 160, 34, topS, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+            draw_label(a, isP ? 12.0f : 20.0f, 128, isP ? 278.0f : 220.0f, 34, tr(a, curK), isP ? 0 : 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, isP ? 304.0f : 260.0f, 128, 160, 34, curS, 1, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             if (a->newRecord) {
                 // Exact arcaderesults / versusresults / survivalresults / timeattackresults.ui 'new_record' banner
                 int blink = ((a->nowMs / 350u) & 1u) ? 255 : 175;
-                draw_label(a, 40, 178, 400, 40, tr(a, "new_record"), 2, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 235, 0, blink);
+                draw_label(a, 24, 178, 432, 40, tr(a, "new_record"), 2, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, 235, 0, blink);
             }
             const char* cont[1] = { tr(a, "continue") };
-            draw_blmenu(a, 80, 248, 400, 50, cont, 1, 0, 2, 100.0f, true, true);
+            draw_blmenu(a, 80.0f, 248, 400.0f, 50, cont, 1, 0, 2, isP ? 80.0f : 100.0f, true, true);
             return;
         }
 
         case BLSCR_RETRY_ASK: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (!a->hasLive3dBg) BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, a->hasLive3dBg ? 115 : 140);
             if (a->mode == BLMODE_VERSUS) {
-                draw_bllabel(a, 0, 5, 240, 40, tr(a, "versus"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+                draw_bllabel(a, 0, 5, isP ? 360.0f : 240.0f, 40, tr(a, "versus"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
                 const char* opts[3] = { tr(a, "retry_battleq"), tr(a, "combat_settings"), tr(a, "main_menu") };
-                draw_blmenu(a, 80, 100, 400, 180, opts, 3, a->sel, 2, 40.0f, true, true);
+                draw_blmenu(a, isP ? 16.0f : 80.0f, 100, isP ? 464.0f : 400.0f, 180, opts, 3, a->sel, 2, isP ? 22.0f : 40.0f, true, true);
             } else {
-                draw_label(a, 40, 90, 400, 44, tr(a, "retry_battleq"), 2, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_label(a, isP ? 24.0f : 40.0f, 84, isP ? 432.0f : 400.0f, 52, tr(a, "retry_battleq"), isP ? 1 : 2, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                 const char* opts[2] = { tr(a, "yes"), tr(a, "no") };
-                draw_blmenu(a, 130, 170, 350, 100, opts, 2, a->sel, 2, 140.0f, true, true);
+                draw_blmenu(a, isP ? 80.0f : 130.0f, 170, isP ? 400.0f : 350.0f, 100, opts, 2, a->sel, 2, isP ? 110.0f : 140.0f, true, true);
             }
             return;
         }
 
         // ---- Settings (Audio, Languages, Controls, 6-Level Graphics) ----
         case BLSCR_SETTINGS: {
-            if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
+            const bool isP = (cv->dispW < cv->dispH);
+            if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 205);
             else BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 240, 40, tr(a, "settings"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 360.0f : 240.0f, 40, tr(a, "settings"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* gfxLbl = (a->prof.language == BLLANG_VI) ? "ĐỒ HOẠ" :
                                  (a->prof.language == BLLANG_ID) ? "GRAFIS" : "GRAPHICS";
             const char* opts[4] = { tr(a, "audio"), tr(a, "languages"), tr(a, "controls"), gfxLbl };
-            draw_blmenu(a, 80, 72, 400, 188, opts, 4, a->sel, 2, 26.0f, true, true);
+            draw_blmenu(a, isP ? 16.0f : 80.0f, 72, isP ? 464.0f : 400.0f, 188, opts, 4, a->sel, 2, isP ? 20.0f : 26.0f, true, true);
             draw_back_hint(a);
             return;
         }
@@ -4003,19 +4443,20 @@ void BLApp_Render(BLApp* a) {
                 draw_label(a, 396, 6, 72, 22, scBuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
             }
 
+            const bool isP = (cv->dispW < cv->dispH);
             for (int vi = 0; vi < visRows; ++vi) {
                 int r = top + vi;
-                float ry = 40.0f + (float)vi * 21.5f;
+                float ry = (isP ? 38.0f : 40.0f) + (float)vi * (isP ? 21.0f : 21.5f);
                 bool isSel = (a->sel == r);
-                if (isSel) BLC_DrawRect(cv, 14, ry, 452, 20.5f, 255, 220, 0, 56);
+                if (isSel) BLC_DrawRect(cv, isP ? 10.0f : 14.0f, ry, isP ? 460.0f : 452.0f, 20.0f, 255, 220, 0, 56);
                 if (r < 8) {
                     int lv = 8 - r;
                     const char* nm = (lg == BLLANG_VI) ? KNamesVI[r] : (lg == BLLANG_ID ? KNamesID[r] : KNamesEN[r]);
-                    draw_label(a, 22, ry, 360, 20, nm, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
+                    draw_label(a, isP ? 14.0f : 22.0f, ry, isP ? 344.0f : 360.0f, 20, nm, 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
                                255, 255, isSel ? 0 : 255, 255);
                     if (lv == activeLv) {
                         const char* cur = (lg == BLLANG_VI) ? "[D\xC3\x99NG]" : (lg == BLLANG_ID ? "[AKTIF]" : "[ON]");
-                        draw_label(a, 376, ry, 84, 20, cur, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true,
+                        draw_label(a, isP ? 360.0f : 376.0f, ry, isP ? 106.0f : 84.0f, 20, cur, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true,
                                    110, 255, 110, 255);
                     }
                 } else {
@@ -4024,59 +4465,79 @@ void BLApp_Render(BLApp* a) {
                     const char* sVal = on
                         ? ((lg == BLLANG_VI) ? "< B\xE1\xBA\xACT >" : (lg == BLLANG_ID ? "< AKTIF >" : "< ON >"))
                         : ((lg == BLLANG_VI) ? "< T\xE1\xBA\xAET >" : (lg == BLLANG_ID ? "< MATI >"  : "< OFF >"));
-                    draw_label(a, 22, ry, 286, 20, KFxLbl[lg][fi], 0, BLTXT_LEFT, 1, BLTXT_SHADOW, true,
+                    draw_label(a, isP ? 14.0f : 22.0f, ry, isP ? 316.0f : 286.0f, 20, KFxLbl[lg][fi], 0, BLTXT_LEFT, 1, BLTXT_SHADOW, true,
                                180, 235, 255, 255);
-                    draw_label(a, 310, ry, 150, 20, sVal, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true,
+                    draw_label(a, isP ? 332.0f : 310.0f, ry, isP ? 134.0f : 150.0f, 20, sVal, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true,
                                on ? 110 : 255, on ? 255 : 140, on ? 110 : 120, 255);
                 }
-                BLC_DrawRect(cv, 18, ry + 20.5f, 444, 1, 255, 255, 255, 36);
+                BLC_DrawRect(cv, isP ? 14.0f : 18.0f, ry + 20.0f, isP ? 452.0f : 444.0f, 1, 255, 255, 255, 36);
             }
             int selIdx = a->sel;
             if (selIdx < 0) selIdx = 0;
             if (selIdx >= totalRows) selIdx = totalRows - 1;
-            BLC_DrawRect(cv, 14, 238, 452, 44, 0, 0, 0, 200);
-            BLC_DrawRect(cv, 14, 238, 452, 2, 255, 220, 0, 220);
+            const float descY = isP ? 232.0f : 238.0f;
+            const float descH = isP ? 48.0f : 44.0f;
+            BLC_DrawRect(cv, isP ? 10.0f : 14.0f, descY, isP ? 460.0f : 452.0f, descH, 0, 0, 0, 200);
+            BLC_DrawRect(cv, isP ? 10.0f : 14.0f, descY, isP ? 460.0f : 452.0f, 2, 255, 220, 0, 220);
             const char* desc = (lg == BLLANG_VI) ? KDescVI[selIdx] : (lg == BLLANG_ID ? KDescID[selIdx] : KDescEN[selIdx]);
-            BLC_DrawTextBox(cv, 0, desc, 20, 242, 440, 36, BLTXT_CENTER, BLTXT_SHADOW, 0, 235, 245, 255, 255, 0, 0);
+            draw_label(a, isP ? 16.0f : 20.0f, descY + 3.0f, isP ? 448.0f : 440.0f, descH - 6.0f, desc, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 235, 245, 255, 255);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_SETTINGS_AUDIO: {
-            if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
+            const bool isP = (cv->dispW < cv->dispH);
+            if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 205);
             else BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 240, 40, tr(a, "audio"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_picture(a, "bl_textbox_tga7", 0, 110, 480, 210, false, 0, 0, 480, 210, 220);
+            draw_bllabel(a, 0, 5, isP ? 360.0f : 240.0f, 40, tr(a, "audio"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            if (isP) {
+                draw_picture(a, "bl_textbox_tga7", 0, 68, 480, 252, false, 0, 0, 480, 210, 220);
+                draw_label(a, 40, 96, 400, 26, tr(a, "music"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                           255, 255, a->sel == 0 ? 0 : 255, 255);
+                draw_picture(a, "bl_gui_slider_less", 26, 128, 64, 32, true, 0, 0, 0, 0, 255);
+                draw_sliderbar(a, 98, 132, 284, 24, (float)a->prof.musicVol / 10.0f, a->sel == 0);
+                draw_picture(a, "bl_gui_slider_more", 390, 128, 64, 32, true, 0, 0, 0, 0, 255);
 
-            draw_label(a, 120, 132, 240, 28, tr(a, "music"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
-                       255, 255, a->sel == 0 ? 0 : 255, 255);
-            draw_picture(a, "bl_gui_slider_less", 70, 152, 48, 48, true, 0, 0, 0, 0, 255);
-            draw_sliderbar(a, 120, 162, 240, 28, (float)a->prof.musicVol / 10.0f, a->sel == 0);
-            draw_picture(a, "bl_gui_slider_more", 362, 152, 48, 48, true, 0, 0, 0, 0, 255);
+                draw_label(a, 40, 184, 400, 26, tr(a, "sound"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                           255, 255, a->sel == 1 ? 0 : 255, 255);
+                draw_picture(a, "bl_gui_slider_less", 26, 216, 64, 32, true, 0, 0, 0, 0, 255);
+                draw_sliderbar(a, 98, 220, 284, 24, (float)a->prof.soundVol / 10.0f, a->sel == 1);
+                draw_picture(a, "bl_gui_slider_more", 390, 216, 64, 32, true, 0, 0, 0, 0, 255);
+            } else {
+                draw_picture(a, "bl_textbox_tga7", 0, 110, 480, 210, false, 0, 0, 480, 210, 220);
 
-            draw_label(a, 120, 206, 240, 28, tr(a, "sound"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
-                       255, 255, a->sel == 1 ? 0 : 255, 255);
-            draw_picture(a, "bl_gui_slider_less", 70, 226, 48, 48, true, 0, 0, 0, 0, 255);
-            draw_sliderbar(a, 120, 236, 240, 28, (float)a->prof.soundVol / 10.0f, a->sel == 1);
-            draw_picture(a, "bl_gui_slider_more", 362, 226, 48, 48, true, 0, 0, 0, 0, 255);
+                draw_label(a, 120, 132, 240, 28, tr(a, "music"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                           255, 255, a->sel == 0 ? 0 : 255, 255);
+                draw_picture(a, "bl_gui_slider_less", 70, 152, 48, 48, true, 0, 0, 0, 0, 255);
+                draw_sliderbar(a, 120, 162, 240, 28, (float)a->prof.musicVol / 10.0f, a->sel == 0);
+                draw_picture(a, "bl_gui_slider_more", 362, 152, 48, 48, true, 0, 0, 0, 0, 255);
+
+                draw_label(a, 120, 206, 240, 28, tr(a, "sound"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                           255, 255, a->sel == 1 ? 0 : 255, 255);
+                draw_picture(a, "bl_gui_slider_less", 70, 226, 48, 48, true, 0, 0, 0, 0, 255);
+                draw_sliderbar(a, 120, 236, 240, 28, (float)a->prof.soundVol / 10.0f, a->sel == 1);
+                draw_picture(a, "bl_gui_slider_more", 362, 226, 48, 48, true, 0, 0, 0, 0, 255);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_SETTINGS_LANG: {
-            if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 200);
+            const bool isP = (cv->dispW < cv->dispH);
+            if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 205);
             else BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 320, 40, tr(a, "languages"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 400.0f : 320.0f, 40, tr(a, "languages"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* opts[3] = { tr(a, "lang_english"), tr(a, "lang_vietnamese"), tr(a, "lang_indonesian") };
-            draw_blmenu(a, 60, 86, 420, 160, opts, 3, a->sel, 2, 28.0f, true, true);
+            draw_blmenu(a, isP ? 16.0f : 60.0f, 86, isP ? 464.0f : 420.0f, 160, opts, 3, a->sel, 2, isP ? 20.0f : 28.0f, true, true);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_SETTINGS_CONTROLS: {
+            const bool isP = (cv->dispW < cv->dispH);
             if (a->fromPause) BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 215);
             else { BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs); BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 175); }
-            draw_bllabel(a, 0, 5, 320, 36, tr(a, "controls"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 400.0f : 320.0f, 36, tr(a, "controls"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
 
             const int lg = (a->prof.language >= 0 && a->prof.language < BLLANG_COUNT) ? a->prof.language : 0;
             const char* actLabels[BLACT_COUNT] = {
@@ -4087,22 +4548,24 @@ void BLApp_Render(BLApp* a) {
                 (lg == BLLANG_VI) ? "\xC4\x90\xE1\xBA\xA5m" : (lg == BLLANG_ID ? "Pukul" : "Punch"),
                 (lg == BLLANG_VI) ? "\xC4\x90\xC3\xA1"    : (lg == BLLANG_ID ? "Tendang" : "Kick")
             };
+            const float rowY0 = isP ? 44.0f : 50.0f;
+            const float rowSt = isP ? 26.0f : 28.0f;
             for (int i = 0; i < BLACT_COUNT; ++i) {
-                float ry = 50.0f + (float)i * 28.0f;
+                float ry = rowY0 + (float)i * rowSt;
                 bool isSel = (a->sel == i);
-                if (isSel) BLC_DrawRect(cv, 18, ry, 444, 26, 255, 255, 0, 48);
-                draw_label(a, 28, ry + 1.0f, 250, 24, actLabels[i], 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
+                if (isSel) BLC_DrawRect(cv, isP ? 14.0f : 18.0f, ry, isP ? 452.0f : 444.0f, 24, 255, 255, 0, 48);
+                draw_label(a, isP ? 22.0f : 28.0f, ry, 250, 24, actLabels[i], 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
                            255, 255, isSel ? 0 : 255, 255);
                 const char* val = (isSel && a->waitingKey) ? tr(a, "ctrl_press_key") : BLApp_KeyName(a->prof.keyMap[i]);
-                draw_label(a, 280, ry + 1.0f, 172, 24, val, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true,
+                draw_label(a, 274, ry, isP ? 184.0f : 178.0f, 24, val, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true,
                            255, (isSel && a->waitingKey) ? 100 : 255, isSel ? 0 : 220, 255);
-                BLC_DrawRect(cv, 22, ry + 26.0f, 436, 1, 255, 255, 255, 50);
+                BLC_DrawRect(cv, isP ? 18.0f : 22.0f, ry + 24.5f, isP ? 444.0f : 436.0f, 1, 255, 255, 255, 50);
             }
             {
-                float ry = 50.0f + (float)BLACT_COUNT * 28.0f + 4.0f;
+                float ry = rowY0 + (float)BLACT_COUNT * rowSt + 4.0f;
                 bool isSel = (a->sel == BLACT_COUNT);
-                if (isSel) BLC_DrawRect(cv, 18, ry, 444, 26, 255, 255, 0, 48);
-                draw_label(a, 28, ry + 1.0f, 424, 24, tr(a, "ctrl_reset_default"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
+                if (isSel) BLC_DrawRect(cv, isP ? 14.0f : 18.0f, ry, isP ? 452.0f : 444.0f, 25, 255, 255, 0, 48);
+                draw_label(a, 24, ry, 432, 24, tr(a, "ctrl_reset_default"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, true,
                            255, 255, isSel ? 0 : 255, 255);
             }
             {
@@ -4115,7 +4578,7 @@ void BLApp_Render(BLApp* a) {
                     o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_PUNCH]));
                     o = put_s(o, "/");
                     o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_KICK]));
-                    o = put_s(o, "  |  \xC4\x90\xE1\xBB\xA1: Gi\xE1\xBB\xAF ");
+                    o = put_s(o, " | \xC4\x90\xE1\xBB\xA1: Gi\xE1\xBB\xAF ");
                     put_s(o, key_pill_label(a->prof.keyMap[BLACT_LEFT]));
                 } else if (lg == BLLANG_ID) {
                     o = put_s(o, "Bawah: Tahan ");
@@ -4124,7 +4587,7 @@ void BLApp_Render(BLApp* a) {
                     o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_PUNCH]));
                     o = put_s(o, "/");
                     o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_KICK]));
-                    o = put_s(o, "  |  Tangkis: Tahan ");
+                    o = put_s(o, " | Tangkis: ");
                     put_s(o, key_pill_label(a->prof.keyMap[BLACT_LEFT]));
                 } else {
                     o = put_s(o, "Low: Hold ");
@@ -4133,58 +4596,68 @@ void BLApp_Render(BLApp* a) {
                     o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_PUNCH]));
                     o = put_s(o, "/");
                     o = put_s(o, key_pill_label(a->prof.keyMap[BLACT_KICK]));
-                    o = put_s(o, "  |  Block: Hold ");
+                    o = put_s(o, " | Block: Hold ");
                     put_s(o, key_pill_label(a->prof.keyMap[BLACT_LEFT]));
                 }
-                draw_label(a, 18, 256, 444, 22, tip, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 225, 95, 240);
+                draw_label(a, 14, isP ? 236.0f : 256.0f, 452, isP ? 36.0f : 22.0f, tip, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 225, 95, 240);
             }
-            draw_label(a, 54, 286, 416, 22, tr(a, "ctrl_hint"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 220, 220, 220, 230);
+            draw_label(a, isP ? 72.0f : 54.0f, isP ? 280.0f : 286.0f, isP ? 398.0f : 416.0f, 30, tr(a, "ctrl_hint"), 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 220, 220, 220, 230);
             draw_back_hint(a);
             return;
         }
 
         // ---- Player Profile, Achievements, Stats, Art Gallery, 10-Unique Fighter Gallery ----
         case BLSCR_PLAYER_PROFILE: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            draw_bllabel(a, 0, 5, 300, 40, tr(a, "player_profile"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 400.0f : 300.0f, 40, tr(a, "player_profile"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             const char* opts[4] = { tr(a, "achievements"), tr(a, "statistics"), tr(a, "art"), tr(a, "fighters") };
-            draw_blmenu(a, 80, 74, 400, 200, opts, 4, a->sel, 2, 32.0f, true, true);
+            draw_blmenu(a, isP ? 16.0f : 80.0f, 74, isP ? 464.0f : 400.0f, 200, opts, 4, a->sel, 2, isP ? 20.0f : 32.0f, true, true);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_ACHIEVEMENTS: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 175);
             int got = 0;
             for (int i = 0; i < BL_NUM_ACHVS; ++i) if (a->prof.achvUnlocked[i]) got++;
-            draw_bllabel(a, 0, 5, 300, 36, tr(a, "achievements"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 340.0f : 300.0f, 36, tr(a, "achievements"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             char cntBuf[32]; put_i(put_s(put_i(cntBuf, got), " / "), BL_NUM_ACHVS);
             draw_label(a, 340, 8, 126, 26, cntBuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
 
             int start = a->sel * 4;
             for (int row = 0; row < 4 && start + row < BL_NUM_ACHVS; ++row) {
                 int idx = start + row;
-                float ry = 48.0f + (float)row * 56.0f;
+                float ry = 46.0f + (float)row * 56.0f;
                 int unl = a->prof.achvUnlocked[idx] != 0;
-                draw_picture(a, unl ? KAchvs[idx].onTex : KAchvs[idx].offTex, 26, ry, 48, 48, true, 0, 0, 0, 0, 255);
-                draw_label(a, 84, ry + 6.0f, 376, 38, tr(a, KAchvs[idx].descKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
-                           unl ? 255 : 170, unl ? 255 : 170, unl ? 0 : 170, 255);
-                BLC_DrawRect(cv, 26, ry + 52.0f, 434, 1, 255, 255, 255, 60);
+                if (isP) {
+                    draw_picture(a, unl ? KAchvs[idx].onTex : KAchvs[idx].offTex, 14, ry + 6.0f, 72, 36, true, 0, 0, 0, 0, 255);
+                    draw_label(a, 94, ry + 2.0f, 372, 46, tr(a, KAchvs[idx].descKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
+                               unl ? 255 : 170, unl ? 255 : 170, unl ? 0 : 170, 255);
+                    BLC_DrawRect(cv, 14, ry + 52.0f, 452, 1, 255, 255, 255, 60);
+                } else {
+                    draw_picture(a, unl ? KAchvs[idx].onTex : KAchvs[idx].offTex, 26, ry, 48, 48, true, 0, 0, 0, 0, 255);
+                    draw_label(a, 84, ry + 6.0f, 376, 38, tr(a, KAchvs[idx].descKey), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false,
+                               unl ? 255 : 170, unl ? 255 : 170, unl ? 0 : 170, 255);
+                    BLC_DrawRect(cv, 26, ry + 52.0f, 434, 1, 255, 255, 255, 60);
+                }
             }
             const int nPages = (BL_NUM_ACHVS + 3) / 4;
             char pgBuf[32]; put_i(put_s(put_i(pgBuf, a->sel + 1), " / "), nPages);
-            draw_label(a, 190, 282, 100, 28, pgBuf, 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, 180, 284, 120, 28, pgBuf, 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_STATS: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 165);
-            draw_bllabel(a, 0, 5, 280, 40, tr(a, "statistics"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 260.0f : 280.0f, 40, tr(a, "statistics"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             static const char* const KPgTit[3] = { "game_modes", "battles", "moves" };
-            draw_label(a, 260, 8, 200, 26, tr(a, KPgTit[a->sel % 3]), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
+            draw_label(a, isP ? 236.0f : 260.0f, 8, isP ? 230.0f : 200.0f, 26, tr(a, KPgTit[a->sel % 3]), 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, true, 255, 255, 0, 255);
 
             char vbuf[64];
             if (a->sel == 0) {
@@ -4198,14 +4671,14 @@ void BLApp_Render(BLApp* a) {
                                 a->prof.topSurvivalWins, a->prof.bestTimeAttackMs / 1000 };
                 for (int i = 0; i < 5; ++i) {
                     float ry = 56.0f + (float)i * 42.0f;
-                    draw_label(a, 24, ry, 230, 26, tr(a, labels[i]), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                    draw_label(a, isP ? 14.0f : 24.0f, ry, isP ? 248.0f : 230.0f, 26, tr(a, labels[i]), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                     if (i == 0) fmt_dd(vbuf, (int)sizeof(vbuf), tr(a, "level_and_xp"), bestLv, vals[0]);
                     else if (i == 4) {
                         if (a->prof.bestTimeAttackMs <= 0) put_s(vbuf, "--:--");
                         else put_2(put_s(put_2(vbuf, vals[4] / 60), ":"), vals[4] % 60);
                     } else put_i(vbuf, vals[i]);
-                    draw_label(a, 256, ry, 200, 26, vbuf, i == 0 ? 0 : 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-                    BLC_DrawRect(cv, 24, ry + 32.0f, 432, 1, 255, 255, 255, 80);
+                    draw_label(a, isP ? 264.0f : 256.0f, ry, isP ? 202.0f : 200.0f, 26, vbuf, (i == 0 || isP) ? 0 : 1, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                    BLC_DrawRect(cv, isP ? 14.0f : 24.0f, ry + 32.0f, isP ? 452.0f : 432.0f, 1, 255, 255, 255, 80);
                 }
             } else if (a->sel == 1) {
                 // Exact stats2.ui: ALL 7 original rows (fights, wins, wins_in_a_row, loses, draws, perfects, great)
@@ -4214,10 +4687,10 @@ void BLApp_Render(BLApp* a) {
                                 a->prof.totalLosses, a->prof.totalDraws, a->prof.totalPerfects, a->prof.totalGreats };
                 for (int i = 0; i < 7; ++i) {
                     float ry = 48.0f + (float)i * 32.0f;
-                    draw_label(a, 28, ry, 280, 24, tr(a, labels[i]), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                    draw_label(a, isP ? 16.0f : 28.0f, ry, isP ? 310.0f : 280.0f, 24, tr(a, labels[i]), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                     put_i(vbuf, vals[i]);
-                    draw_label(a, 312, ry, 140, 24, vbuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-                    BLC_DrawRect(cv, 28, ry + 26.0f, 424, 1, 255, 255, 255, 70);
+                    draw_label(a, isP ? 328.0f : 312.0f, ry, isP ? 136.0f : 140.0f, 24, vbuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                    BLC_DrawRect(cv, isP ? 16.0f : 28.0f, ry + 26.0f, isP ? 448.0f : 424.0f, 1, 255, 255, 255, 70);
                 }
             } else {
                 // Exact stats3.ui: ALL 7 original rows (attack_avg %, block_avg %, counters, grabs, stuns, special_moves, end_moves)
@@ -4230,25 +4703,26 @@ void BLApp_Render(BLApp* a) {
                                 a->prof.totalStuns, a->prof.totalSpecials, a->prof.totalEndMoves };
                 for (int i = 0; i < 7; ++i) {
                     float ry = 48.0f + (float)i * 32.0f;
-                    draw_label(a, 28, ry, 280, 24, tr(a, labels[i]), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                    draw_label(a, isP ? 16.0f : 28.0f, ry, isP ? 310.0f : 280.0f, 24, tr(a, labels[i]), 0, BLTXT_LEFT, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
                     if (i <= 1) put_s(put_i(vbuf, vals[i]), " %"); else put_i(vbuf, vals[i]);
-                    draw_label(a, 312, ry, 140, 24, vbuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-                    BLC_DrawRect(cv, 28, ry + 26.0f, 424, 1, 255, 255, 255, 70);
+                    draw_label(a, isP ? 328.0f : 312.0f, ry, isP ? 136.0f : 140.0f, 24, vbuf, 0, BLTXT_RIGHT, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+                    BLC_DrawRect(cv, isP ? 16.0f : 28.0f, ry + 26.0f, isP ? 448.0f : 424.0f, 1, 255, 255, 255, 70);
                 }
             }
             char pgBuf[16]; put_i(put_s(put_i(pgBuf, a->sel + 1), " / "), 3);
-            draw_label(a, 190, 282, 100, 26, pgBuf, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            draw_label(a, 180, 284, 120, 26, pgBuf, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_ART_GALLERY: {
+            const bool isP = (cv->dispW < cv->dispH);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 255);
             int unlArts[BL_NUM_ARTS], nUnl = 0;
             for (int i = 0; i < BL_NUM_ARTS; ++i) if (BLApp_IsArtUnlocked(a, i)) unlArts[nUnl++] = i;
             if (nUnl > 0) {
                 int artIdx = unlArts[a->sel % nUnl];
-                draw_picture(a, KArtMeta[artIdx].tex, 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+                draw_picture(a, KArtMeta[artIdx].tex, 0, 0, 480, 320, isP, 0, 0, 480, 320, 255);
                 char idxStr[32]; put_i(put_s(put_i(idxStr, (a->sel % nUnl) + 1), " / "), nUnl);
                 draw_label(a, 180, 286, 120, 24, idxStr, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
             }
@@ -4257,59 +4731,89 @@ void BLApp_Render(BLApp* a) {
         }
 
         case BLSCR_FIGHTER_GALLERY_SELECT: {
-            // Exact fightergalleryselect.ui: 5x2 grid of 10 unique fighters with bl_fighterlocked_icon
+            // 5x2 grid on landscape (fightergalleryselect.ui); crisp symmetrical 2x5 portrait grid (true 91:70 aspect!)
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 145);
-            draw_bllabel(a, 0, 5, 300, 36, tr(a, "fighters"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 380.0f : 300.0f, 36, tr(a, "fighters"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
 
             for (int i = 0; i < BL_NUM_PROFILES; ++i) {
-                int col = i % 5, row = i / 5;
-                float gx = 18.0f + (float)col * 90.0f;
-                float gy = 62.0f + (float)row * 92.0f;
+                float gx, gy, gw, gh;
+                if (isP) {
+                    int col = i % 2, row = i / 2;
+                    gw = 140.0f; gh = 48.0f; // crisp 91:70 thumbnails evenly balanced across 240px
+                    gx = 84.0f + (float)col * 172.0f;
+                    gy = 36.0f + (float)row * 47.0f;
+                } else {
+                    int col = i % 5, row = i / 5;
+                    gw = 84.0f; gh = 66.0f;
+                    gx = 18.0f + (float)col * 90.0f;
+                    gy = 62.0f + (float)row * 92.0f;
+                }
                 int unl = BLApp_IsProfileUnlocked(a, i);
                 bool isSel = (i == a->sel);
                 draw_picture(a, unl ? KUniqueProfiles[i].iconTex : "bl_fighterlocked_icon",
-                             gx, gy, 84.0f, 66.0f, false, 0, 0, 91, 70, isSel ? 255 : 195);
+                             gx, gy, gw, gh, isP, 0, 0, 91, 70, isSel ? 255 : 195);
                 if (isSel) {
-                    draw_border_rect(a, gx - 2, gy - 2, 88.0f, 70.0f, unl ? 255 : 255, unl ? 255 : 90, unl ? 0 : 90, 255);
+                    draw_border_rect(a, gx - 2, gy - (isP ? 1.0f : 2.0f), gw + 4.0f, gh + (isP ? 2.0f : 4.0f),
+                                     unl ? 255 : 255, unl ? 255 : 90, unl ? 0 : 90, 255);
                 }
             }
             int cur = a->sel % BL_NUM_PROFILES;
             int curUnl = BLApp_IsProfileUnlocked(a, cur);
-            draw_label(a, 60, 260, 360, 28, curUnl ? tr(a, KUniqueProfiles[cur].trName) : tr(a, "locked_item"),
+            draw_label(a, isP ? 70.0f : 60.0f, isP ? 280.0f : 260.0f, isP ? 396.0f : 360.0f, 28,
+                       curUnl ? tr(a, KUniqueProfiles[cur].trName) : tr(a, "locked_item"),
                        1, BLTXT_CENTER, 1, BLTXT_SHADOW, true, 255, curUnl ? 255 : 100, curUnl ? 0 : 100, 255);
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_FIGHTER_GALLERY: {
-            // Exact fightergalleryprofile.ui
+            // Exact fightergalleryprofile.ui (landscape); stacked portrait top + full-width bio bottom on portrait!
+            const bool isP = (cv->dispW < cv->dispH);
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 155);
             const BLUniqueProfile& up = KUniqueProfiles[a->sel % BL_NUM_PROFILES];
-            BLC_DrawRect(cv, 18, 68, 196, 196, 255, 255, 0, 255);
-            BLC_DrawRect(cv, 20, 70, 192, 192, 240, 240, 240, 255);
-            draw_picture(a, up.profilePic, 20, 70, 192, 192, true, 0, 0, 0, 0, 255);
-            draw_bllabel(a, 140, 18, 340, 36, tr(a, up.trName), 1, BLTXT_RIGHT, 18.0f, true, 255, 255, 0, 255);
-            draw_paged_textbox(a, 230, 58, 230, 200, tr(a, up.profileTextKey), 0, BLTXT_LEFT, 0, BLTXT_SHADOW, false,
-                               a->pageIdx, 255, 255, 255, 255);
+            if (isP) {
+                draw_bllabel(a, 0, 6, 464, 32, tr(a, up.trName), 1, BLTXT_LEFT, 14.0f, true, 255, 255, 0, 255);
+                BLC_DrawRect(cv, 148, 42, 184, 92, 255, 255, 0, 255);
+                BLC_DrawRect(cv, 150, 43, 180, 90, 240, 240, 240, 255);
+                draw_picture(a, up.profilePic, 150, 43, 180, 90, true, 0, 0, 0, 0, 255);
+                draw_paged_textbox(a, 20, 142, 440, 136, tr(a, up.profileTextKey), 0, BLTXT_LEFT, 0, BLTXT_SHADOW, false,
+                                   a->pageIdx, 255, 255, 255, 255);
+            } else {
+                BLC_DrawRect(cv, 18, 68, 196, 196, 255, 255, 0, 255);
+                BLC_DrawRect(cv, 20, 70, 192, 192, 240, 240, 240, 255);
+                draw_picture(a, up.profilePic, 20, 70, 192, 192, true, 0, 0, 0, 0, 255);
+                draw_bllabel(a, 140, 18, 340, 36, tr(a, up.trName), 1, BLTXT_RIGHT, 18.0f, true, 255, 255, 0, 255);
+                draw_paged_textbox(a, 230, 58, 230, 200, tr(a, up.profileTextKey), 0, BLTXT_LEFT, 0, BLTXT_SHADOW, false,
+                                   a->pageIdx, 255, 255, 255, 255);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_CREDITS_SELECT: {
-            draw_picture(a, "bl_versusscreen_background", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
-            draw_bllabel(a, 0, 5, 200, 40, tr(a, "credits"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
-            draw_picture(a, "logo_dle_128x128", 80, 96, 128, 128, true, 0, 0, 0, 0, a->sel == 0 ? 255 : 130);
-            draw_picture(a, "logo_ig_128x128", 272, 96, 128, 128, true, 0, 0, 0, 0, a->sel == 1 ? 255 : 130);
-            if (a->sel == 0) BLC_DrawRect(cv, 80, 228, 128, 3, 255, 255, 0, 255);
-            else             BLC_DrawRect(cv, 272, 228, 128, 3, 255, 255, 0, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            draw_bg_cover(a, "bl_versusscreen_background", 0, 0, 480, 320);
+            draw_bllabel(a, 0, 5, isP ? 360.0f : 200.0f, 40, tr(a, "credits"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            if (isP) {
+                draw_picture(a, "logo_dle_128x128", 40, 108, 180, 90, true, 0, 0, 0, 0, a->sel == 0 ? 255 : 130);
+                draw_picture(a, "logo_ig_128x128", 260, 108, 180, 90, true, 0, 0, 0, 0, a->sel == 1 ? 255 : 130);
+                if (a->sel == 0) BLC_DrawRect(cv, 40, 204, 180, 3, 255, 255, 0, 255);
+                else             BLC_DrawRect(cv, 260, 204, 180, 3, 255, 255, 0, 255);
+            } else {
+                draw_picture(a, "logo_dle_128x128", 80, 96, 128, 128, true, 0, 0, 0, 0, a->sel == 0 ? 255 : 130);
+                draw_picture(a, "logo_ig_128x128", 272, 96, 128, 128, true, 0, 0, 0, 0, a->sel == 1 ? 255 : 130);
+                if (a->sel == 0) BLC_DrawRect(cv, 80, 228, 128, 3, 255, 255, 0, 255);
+                else             BLC_DrawRect(cv, 272, 228, 128, 3, 255, 255, 0, 255);
+            }
             draw_back_hint(a);
             return;
         }
 
         case BLSCR_CREDITS_ROLL: {
-            draw_picture(a, "bl_versusscreen_background", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+            draw_bg_cover(a, "bl_versusscreen_background", 0, 0, 480, 320);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 150);
             // Exact creditsdle.ui (1..125) & creditsindiagames.ui (1..38) ranges
             const char* prefix = a->creditsIdx == 0 ? "credits_dle_" : "credits_ig_";
@@ -4332,13 +4836,15 @@ void BLApp_Render(BLApp* a) {
 
         case BLSCR_ABOUT: {
             // Exact gui/about.ui: yellow centered version label (y=54) + disclaimer textbox (y=88, h=170)
-            draw_picture(a, "bl_gui_styleeditor", 0, 0, 480, 320, false, 0, 0, 480, 320, 255);
+            const bool isP = (cv->dispW < cv->dispH);
+            draw_bg_cover(a, "bl_gui_styleeditor", 0, 0, 480, 320);
             BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 145);
-            draw_bllabel(a, 0, 5, 240, 40, tr(a, "about"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
+            draw_bllabel(a, 0, 5, isP ? 360.0f : 240.0f, 40, tr(a, "about"), 0, BLTXT_LEFT, 12.0f, true, 255, 255, 255, 255);
             char verBuf[96];
-            fmt_s(verBuf, (int)sizeof(verBuf), tr(a, "version"), "v0.20.0");
-            draw_label(a, 30, 52, 420, 28, verBuf, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
-            draw_paged_textbox(a, 30, 86, 420, 170, tr(a, "disclaimer"), 0, BLTXT_CENTER, 0, BLTXT_SHADOW, false,
+            fmt_s(verBuf, (int)sizeof(verBuf), tr(a, "version"), "v0.52.0");
+            draw_label(a, 24, isP ? 46.0f : 52.0f, 432, 28, verBuf, 0, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 0, 255);
+            draw_paged_textbox(a, isP ? 24.0f : 30.0f, isP ? 78.0f : 86.0f, isP ? 432.0f : 420.0f, isP ? 194.0f : 170.0f,
+                               tr(a, "disclaimer"), 0, BLTXT_CENTER, 0, BLTXT_SHADOW, false,
                                a->pageIdx, 255, 255, 255, 255);
             draw_back_hint(a);
             return;
@@ -4346,10 +4852,15 @@ void BLApp_Render(BLApp* a) {
 
         case BLSCR_QUIT_CONFIRM: {
             BLMenuBg_Render(&a->bg, cv, a->tex, a->nowMs);
-            BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 150);
-            draw_label(a, 40, 80, 400, 48, tr(a, "exit_confirm"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+            BLC_DrawRect(cv, 0, 0, 480, 320, 0, 0, 0, 165);
             const char* opts[2] = { tr(a, "no"), tr(a, "yes") };
-            draw_blmenu(a, 130, 180, 350, 100, opts, 2, a->sel, 2, 140.0f, true, true);
+            if (cv->dispW < cv->dispH) {
+                draw_label(a, 24, 72, 432, 76, tr(a, "exit_confirm"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_blmenu(a, 80, 174, 400, 108, opts, 2, a->sel, 2, 110.0f, true, true);
+            } else {
+                draw_label(a, 40, 80, 400, 48, tr(a, "exit_confirm"), 1, BLTXT_CENTER, 1, BLTXT_SHADOW, false, 255, 255, 255, 255);
+                draw_blmenu(a, 130, 180, 350, 100, opts, 2, a->sel, 2, 140.0f, true, true);
+            }
             return;
         }
 

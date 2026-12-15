@@ -25,7 +25,9 @@ struct BLCanvas {
     unsigned* fb;
     int dispW, dispH;
     int refW, refH;
-    float scaleX, scaleY; // precomputed dispW/refW and dispH/refH (eliminates float div per widget!)
+    int vpX, vpY, vpW, vpH; // active UI viewport inside display (0,0,dispW,dispH)
+    float scaleX, scaleY;   // precomputed vpW/refW and vpH/refH (eliminates float div per widget!)
+    float textScaleX, textScaleY; // display px per native font px (equals scaleX/scaleY on landscape; aspect-safe on portrait)
     // Origin offset in reference space + display clip stack
     float offX[BLC_CLIP_MAX], offY[BLC_CLIP_MAX];
     BLCRect clip[BLC_CLIP_MAX];
@@ -57,6 +59,23 @@ void BLC_DrawSprite(BLCanvas* c, const BLGuiImg* img,
                     float rx, float ry, float rw, float rh,
                     int sx, int sy, int sw, int sh,
                     int r, int g, int b, int a, bool alphaBlend);
+
+// Full-display aspect-preserving cover background blit (fills 0..dispW x 0..dispH with zero distortion!).
+// biasX1000 in [0..1000]: horizontal focal alignment when cropping wide art for portrait (0=left, 500=center, 1000=right).
+void BLC_DrawSpriteCoverBias(BLCanvas* c, const BLGuiImg* img,
+                             int sx, int sy, int sw, int sh,
+                             int biasX1000, int a, bool alphaBlend);
+void BLC_DrawSpriteCover(BLCanvas* c, const BLGuiImg* img,
+                         int sx, int sy, int sw, int sh,
+                         int a, bool alphaBlend);
+
+// Compute font-native layout box (layW, layH) corresponding to reference-space (boxW, boxH)
+void BLC_TextLayoutBox(const BLCanvas* c, int boxW, int boxH, int* outLayW, int* outLayH);
+
+// Full-display direct stretch blit (fills 0..dispW x 0..dispH, e.g. edge vignette overlay)
+void BLC_DrawSpriteFull(BLCanvas* c, const BLGuiImg* img,
+                        int sx, int sy, int sw, int sh,
+                        int a, bool alphaBlend);
 
 // Text draw matching CCanvas::DrawText (0x48a4ac):
 // Generates white texture with BLText_Render (always left-aligned when alignShift=true, or explicit align),
