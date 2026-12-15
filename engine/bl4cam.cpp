@@ -134,6 +134,15 @@ int BCamDrv_Update(BCamDrv* d, const unsigned char* cams, const unsigned char* c
             }
         }
     if (!d->active) return 0;
-    if (!BCam_Eval(cams, d->idx, (int)(w->now - d->t0), d->dx, d->dy, d->yaw, eye, tgt, focal)) { d->active = 0; return 0; }
+    int camMs = (int)(w->now - d->t0);
+    if (w->devPreview && w->devPreviewHold)
+        {
+        const unsigned char* ce = cams + 8 + 44 * d->idx;
+        const int nf = (int)rd32(ce + 32), fps = (int)rd32(ce + 36);
+        const int lastFr = (nf > 0) ? (nf - 1) : 0;
+        const int maxMs = (fps > 0) ? (int)(((long long)lastFr * 1000) / fps) : (lastFr * 33);
+        if (camMs > maxMs) camMs = maxMs;
+        }
+    if (!BCam_Eval(cams, d->idx, camMs, d->dx, d->dy, d->yaw, eye, tgt, focal)) { d->active = 0; return 0; }
     return 1;
 }

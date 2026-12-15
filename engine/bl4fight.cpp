@@ -925,11 +925,23 @@ static void StartDevPreview(BFWorld* w, int slot, int kind, int animIdx, u32 now
     if (!w->devPreview)
         {
         w->devSavedState = w->mState;
+        /* If triggered during an origin-centered cinematic (Intro/Outro/Start), restore canonical fight start positions (-100/+100 cm) instead of stacking at (0,0)! */
+        const int atOriginCine = (w->mState == BM_START || w->mState == BM_INTRO1 || w->mState == BM_INTRO2 ||
+                                  w->mState == BM_VICT1 || w->mState == BM_VICT2 || w->mState == BM_IDLE);
         for (int s = 0; s < 2; ++s)
             {
-            w->devSavedPos[s][0] = w->f[s].pos[0];
-            w->devSavedPos[s][1] = w->f[s].pos[1];
-            w->devSavedYaw[s] = w->f[s].yaw;
+            if (atOriginCine)
+                {
+                w->devSavedPos[s][0] = (s ? 100 : -100) * 65536;
+                w->devSavedPos[s][1] = 0;
+                w->devSavedYaw[s] = s ? 768 : 256;
+                }
+            else
+                {
+                w->devSavedPos[s][0] = w->f[s].pos[0];
+                w->devSavedPos[s][1] = w->f[s].pos[1];
+                w->devSavedYaw[s] = w->f[s].yaw;
+                }
             }
         w->devPreview = 1;
         }
@@ -943,6 +955,7 @@ static void StartDevPreview(BFWorld* w, int slot, int kind, int animIdx, u32 now
 static void EndDevPreview(BFWorld* w, u32 now)
 {
     w->devPreview = 0;
+    w->devPreviewHold = 0;
     w->mVisible[0] = w->mVisible[1] = 1;
     for (int s = 0; s < 2; ++s)
         {
@@ -956,8 +969,10 @@ static void EndDevPreview(BFWorld* w, u32 now)
     BF_ClearInput(w, 0); BF_ClearInput(w, 1);
     w->mState = BM_FIGHT; w->mT0 = now; w->mFightT0 = now; w->mSkip = 0;
 }
-void BF_PlayIntroNow(BFWorld* w, int slot, int animIdx, u32 now) { StartDevPreview(w, slot, 0, animIdx, now); }
-void BF_PlayOutroNow(BFWorld* w, int slot, int animIdx, u32 now) { StartDevPreview(w, slot, 1, animIdx, now); }
+void BF_PlayIntroNow(BFWorld* w, int slot, int animIdx, u32 now) { if (w) w->devPreviewHold = 0; StartDevPreview(w, slot, 0, animIdx, now); }
+void BF_PlayOutroNow(BFWorld* w, int slot, int animIdx, u32 now) { if (w) w->devPreviewHold = 0; StartDevPreview(w, slot, 1, animIdx, now); }
+void BF_SetDevPreviewHold(BFWorld* w, int hold) { if (w) w->devPreviewHold = hold ? 1 : 0; }
+void BF_EndDevPreview(BFWorld* w, u32 now) { if (w && w->devPreview) EndDevPreview(w, now); }
 void BF_StartReplay(BFWorld* w, u32 now)                                                                       /* CBeatEmUpGame::SetState(6) */
 {
     if (!w) return;
@@ -1035,7 +1050,7 @@ void BF_SetFree(BFWorld* w, int slot, const char* const* intro, int nIntro, cons
 }
 void BF_MatchStart(BFWorld* w, u32 now, const BFMatchCfg* cfg, int humanSlot)
 {
-    w->mCfg = *cfg; w->mHuman = humanSlot; w->mActive = 1; w->mWins[0] = w->mWins[1] = 0; w->mPerfects[0] = w->mPerfects[1] = 0; w->mGreats[0] = w->mGreats[1] = 0; w->mDraws = 0; w->mRound = 0; w->mFightMs = 0; w->mTimeLeft = cfg->timeSec; w->nTxt = 0; w->devPreview = 0;
+    w->mCfg = *cfg; w->mHuman = humanSlot; w->mActive = 1; w->mWins[0] = w->mWins[1] = 0; w->mPerfects[0] = w->mPerfects[1] = 0; w->mGreats[0] = w->mGreats[1] = 0; w->mDraws = 0; w->mRound = 0; w->mFightMs = 0; w->mTimeLeft = cfg->timeSec; w->nTxt = 0; w->devPreview = 0; w->devPreviewHold = 0;
     w->mVisible[0] = w->mVisible[1] = 1;
     for (int i = 0; i < 2; ++i)
         {
@@ -1067,10 +1082,10 @@ static void MatchUpdate(BFWorld* w, u32 t)
     switch (w->mState)
         {
         case BM_INTRO1:
-            if (AnimMs(&w->f[0]) < st || skip) { if (w->devPreview) EndDevPreview(w, t); else if (c->intro2) MSetState(w, BM_INTRO2, t); else MSetState(w, c->readyText ? BM_READY : BM_FIGHT, t); }
+            if (AnimMs(&w->f[0]) < st || skip) { if (w->devPreview) { if (!w->devPreviewHold || skip) EndDevPreview(w, t); } else if (c->intro2) MSetState(w, BM_INTRO2, t); else MSetState(w, c->readyText ? BM_READY : BM_FIGHT, t); }
             break;
         case BM_INTRO2:
-            if (AnimMs(&w->f[1]) < st || skip) { if (w->devPreview) EndDevPreview(w, t); else MSetState(w, c->readyText ? BM_READY : BM_FIGHT, t); }
+            if (AnimMs(&w->f[1]) < st || skip) { if (w->devPreview) { if (!w->devPreviewHold || skip) EndDevPreview(w, t); } else MSetState(w, c->readyText ? BM_READY : BM_FIGHT, t); }
             break;
         case BM_READY: if (st > 3000) MSetState(w, BM_FIGHT, t); break;
         case BM_FIGHT:
@@ -1112,8 +1127,8 @@ static void MatchUpdate(BFWorld* w, u32 t)
                 else MSetState(w, c->victory1 ? BM_VICT1 : BM_DONE, t);
                 }
             break;
-        case BM_VICT1: { u32 dur = AnimMs(&w->f[0]); if ((dur > 100u ? dur - 100u : 0u) < st || skip) { if (w->devPreview) EndDevPreview(w, t); else MSetState(w, BM_DONE, t); } break; }
-        case BM_VICT2: { u32 dur = AnimMs(&w->f[1]); if ((dur > 100u ? dur - 100u : 0u) < st || skip) { if (w->devPreview) EndDevPreview(w, t); else MSetState(w, BM_DONE, t); } break; }
+        case BM_VICT1: { u32 dur = AnimMs(&w->f[0]); if ((dur > 100u ? dur - 100u : 0u) < st || skip) { if (w->devPreview) { if (!w->devPreviewHold || skip) EndDevPreview(w, t); } else MSetState(w, BM_DONE, t); } break; }
+        case BM_VICT2: { u32 dur = AnimMs(&w->f[1]); if ((dur > 100u ? dur - 100u : 0u) < st || skip) { if (w->devPreview) { if (!w->devPreviewHold || skip) EndDevPreview(w, t); } else MSetState(w, BM_DONE, t); } break; }
         default: break;
         }
 }
@@ -1191,13 +1206,8 @@ static void Step(BFWorld* w, u32 t)
     for (int i = 0; i < 2; ++i)
         {
         BFInput* in = &w->in[i];
-        if (in->nEv)
-            {
-            if (in->ev[in->nEv - 1].t + 500u < t)                                         /* CBeatEmUpGame::Update: 500 ms idle expiry */
-                { for (int e = 0; e < in->nEv; ++e) in->ev[e].consumed = 1; }
-            else                                                                          /* per-event 650 ms max lifetime: stops stale pre-knockdown keys firing getup-kick! */
-                { for (int e = 0; e < in->nEv; ++e) if (!in->ev[e].consumed && in->ev[e].t + 650u < t) in->ev[e].consumed = 1; }
-            }
+        if (in->nEv && in->ev[in->nEv - 1].t + 500u < t)                                  /* Exact CBeatEmUpGame::Update (0x17c218): 500 ms idle expiry ONLY (no artificial 650 ms per-event cap breaking 3-key combos like 5+5,46,5!) */
+            { for (int e = 0; e < in->nEv; ++e) in->ev[e].consumed = 1; }
         if (!live)
             {
             /* Exact CBeatEmUpGame::Update: INTRO1/VICT1 only update P0; INTRO2/VICT2 only update P1; all other non-fight states run DummyUpdate on both! */

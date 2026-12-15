@@ -433,23 +433,23 @@ int main() {
     app.screen = BLSCR_SETTINGS_LANG; app.sel = BLLANG_VI; BLApp_OnKey(&app, BLKEY_OK);
     app.mode = BLMODE_TRAINING; app.screen = BLSCR_COMBAT_SETTINGS; app.sel = 0; app.screenT0 = 8200; snap(&app, &cv, fb, "14_vi_train_cfg", 8400);
 
-    // Verify BLP5 save roundtrip + BLP3 -> BLP5 migration
-    CHECK(app.prof.magic == 0x35504C42u, "BLP5 magic set");
+    // Verify BLP6 save roundtrip + BLP3 -> BLP6 migration
+    CHECK(app.prof.magic == 0x36504C42u, "BLP6 magic set");
     BLProfile saved = app.prof;
     BLApp app2; gAppPtr = &app2;
     BLApp_Init(&app2, &cv, &tex, &gui, &gLangs[0], &cb, &saved, (int)sizeof(saved), 200);
-    CHECK(app2.prof.language == BLLANG_VI, "BLP5 reload language");
-    CHECK(app2.prof.storySlots[0].used == 1, "BLP5 reload story slot 0 used");
-    CHECK(BLApp_IsProfileUnlocked(&app2, 1) == 1, "BLP5 reload Shen Lo profile unlocked");
-    CHECK(app2.prof.maxWinStreak == 1 && app2.prof.totalDraws == 1 && app2.prof.totalAttacks == 18 && app2.prof.totalBlocks == 6 && app2.prof.totalStuns == 2, "BLP5 reload full stats");
+    CHECK(app2.prof.language == BLLANG_VI, "BLP6 reload language");
+    CHECK(app2.prof.storySlots[0].used == 1, "BLP6 reload story slot 0 used");
+    CHECK(BLApp_IsProfileUnlocked(&app2, 1) == 1, "BLP6 reload Shen Lo profile unlocked");
+    CHECK(app2.prof.maxWinStreak == 1 && app2.prof.totalDraws == 1 && app2.prof.totalAttacks == 18 && app2.prof.totalBlocks == 6 && app2.prof.totalStuns == 2, "BLP6 reload full stats");
 
-    // Simulate BLP3 save blob (smaller size with 'BLP3' magic) migrating cleanly into BLP5
+    // Simulate BLP3 save blob (smaller size with 'BLP3' magic) migrating cleanly into BLP6
     BLProfile blp3 = saved;
     blp3.magic = 0x33504C42u;
     int blp3Len = (int)((const unsigned char*)&blp3.curWinStreak - (const unsigned char*)&blp3);
     BLApp app3; gAppPtr = &app3;
     BLApp_Init(&app3, &cv, &tex, &gui, &gLangs[0], &cb, &blp3, blp3Len, 300);
-    CHECK(app3.prof.magic == 0x35504C42u && app3.prof.storySlots[0].used == 1 && app3.prof.language == BLLANG_VI, "BLP3->BLP5 migration");
+    CHECK(app3.prof.magic == 0x36504C42u && app3.prof.storySlots[0].used == 1 && app3.prof.language == BLLANG_VI, "BLP3->BLP6 migration");
 
     printf("\n=== bl4app_test v0.17.0: ALL ASSERTIONS PASSED! ===\n");
     BLC_FlushTextCache(&cv);

@@ -1,4 +1,4 @@
-# Bruce Lee S60 Engine (`v0.49.0`)
+# Bruce Lee S60 Engine (`v0.51.0`)
 
 A clean-room, CPU-only 3D fighting game engine and Symbian S60v3 FP2 (ARMv6KZ / Nokia E72) port written in C++98 and hand-tuned ARMv6 assembly.
 
@@ -12,23 +12,25 @@ A clean-room, CPU-only 3D fighting game engine and Symbian S60v3 FP2 (ARMv6KZ / 
 
 ---
 
-## Highlights (`v0.49.0`)
+## Highlights (`v0.51.0`)
 
 - **Pure CPU Software 3D Rasterizer (ARM1176JZF-S / ARMv6KZ)**:
   - Runs natively at `320×240` on Symbian S60v3 (tested on real **Nokia E72-1**, 600 MHz ARM11, **zero GPU / no OpenGL ES**).
   - Hand-written ARMv6ZK assembly hot kernels (`BL4_HOT` `.text.hot` kept at **`12.86 KB`**, comfortably inside Nokia E72's `16 KB` L1 instruction cache).
   - Real-time skeletal skinning, affine/perspective-correct textured triangle rasterization, 4×4 tiled mipmap textures (up to `512×512` / `1024×1024`), dynamic character shadows, CPS cloth/hair physics, and animated arena scenery.
-  - Real-time software audio mixer (`16 kHz` SFX + streaming BGM) via Symbian `CMdaAudioOutputStream`.
-- **Verified Real Nokia E72-1 Hardware Performance (`v0.47.0`–`v0.49.0`, Preset L1, full 320×240 + audio)**:
+  - Real-time software audio mixer (`16 kHz` SFX + streaming BGM) via Symbian `CMdaAudioOutputStream` with S60v3 FP1/FP2 fallback chain (`16 kHz Mono` default → `16 kHz Stereo` / `22.05 / 44.1 / 48 / 8 kHz` + explicit `PCM16` FourCC & in-place stereo expansion).
+- **Verified Real Nokia E72-1 Hardware Performance (measured on `v0.47.0`; identical `12.86 KB` 3D hot kernel in `v0.51.0`, Preset L1, full 320×240 + audio)**:
   - Harbour (Day / Night): **26.1 – 26.6 FPS**
   - Rooftops (Day / Night): **23.6 – 25.2 FPS**
   - Temple Yard (Day / Night): **23.5 – 24.0 FPS**
   - Market Square (Day / Night): **21.0 – 22.6 FPS**
   - Tournament Hall (Day / Night): **21.5 – 22.1 FPS**
-- **Full Game Modes & Features**:
-  - Story Mode, Arcade, Time Attack, Survival, Versus, Training (with Move List & Fight Style Editor), Extras, and Dev Menu (built-in Auto Benchmark, Free Look / Lock Camera, real-time FPS/profiler overlay).
+- **Full Game Modes & Recent Enhancements (`v0.50.0`–`v0.51.0`)**:
+  - Story Mode, Arcade, Time Attack, Survival, Versus, Training (with Move List & Fight Style Editor), Extras, and semi-transparent Dev Menu (built-in Auto Benchmark, Free Look / Lock Camera, live P2 character focus, persistent Intro/Outro previews, real-time FPS/profiler & audio status overlay).
+  - Combo input queue strictly matched to the original `500 ms` idle expiry.
+  - Clean Symbian `KLeaveExit` application exit from Quit Confirm (with `Up/Down/Left/Right` toggle) and OS exit commands.
   - Multi-language UI support (English, Vietnamese, Indonesian) with uniform lining numerals (`inc/bl_digits.h`).
-  - Independent Graphics Presets (`L1`–`L8`) + 3 independent toggleable effects (Shadows, CPS Hair/Belt Physics, Animated Scenery) saved in `BLP5` profile format.
+  - Independent Graphics Presets (`L1`–`L8`) + 3 independent toggleable effects (Shadows, CPS Hair/Belt Physics, Animated Scenery) + saved fighter Intro/Outro selections in `BLP6` profile format.
 
 ---
 
@@ -41,7 +43,7 @@ A clean-room, CPU-only 3D fighting game engine and Symbian S60v3 FP2 (ARMv6KZ / 
 | Kick | `*` | Hold `Down` + `*` for Low Kick |
 | Confirm / Select | `Center / OK` | |
 | Back / Pause | `Right Softkey` | |
-| Dev Menu (in-fight) | `#` | Auto Benchmark, Free Camera, Lock Camera, Graphics FX |
+| Dev Menu (in-fight) | `Call` / `#` | Auto Benchmark, Free Camera, Lock Camera, Graphics FX |
 
 *(Keys can be remapped in Options → Controls.)*
 
@@ -58,7 +60,7 @@ A clean-room, CPU-only 3D fighting game engine and Symbian S60v3 FP2 (ARMv6KZ / 
 ├── data/                 # Symbian UI resource definitions ONLY (BruceLee.rss, BruceLee_reg.rss)
 ├── gfx/                  # Clean original placeholder S60 app icon (64x64 BMP + 8-bit mask)
 ├── sis/                  # Symbian .pkg installer templates (Lite & optional Full)
-├── test/                 # 36+ PC unit & regression tests + minimal Symbian headers stub (symstub/)
+├── test/                 # 38+ PC unit & regression tests + minimal Symbian headers stub (symstub/)
 ├── BruceLee_build.bat    # Windows build script for S60 3rd FP2 SDK + GCC 15.2.0 (GCC4Symbian)
 ├── LICENSE               # MIT License (source code only)
 └── README.md
@@ -96,7 +98,7 @@ A clean-room, CPU-only 3D fighting game engine and Symbian S60v3 FP2 (ARMv6KZ / 
 The engine compiles cleanly on desktop PC with `g++` (MinGW-w64 or Linux GCC) for rapid verification and unit testing:
 
 ```bash
-g++ -O2 -std=gnu++98 -Iinc -Iengine test/bl4v49_test.cpp engine/*.cpp -o bl4v49_test
+g++ -O2 -std=gnu++98 -Iinc -Iengine test/bl4v51_test.cpp engine/*.cpp -o bl4v51_test
 ```
 
 *(Tests that load binary game assets require the user-supplied `data/` files to be present locally.)*
@@ -109,7 +111,7 @@ g++ -O2 -std=gnu++98 -Iinc -Iengine test/bl4v49_test.cpp engine/*.cpp -o bl4v49_
 - **Cách chạy trên Nokia E72 / S60v3**:
   1. Cài bản `BruceLee_Lite_GCC15.sisx` (build từ repo này).
   2. Chép thư mục dữ liệu game hợp lệ của riêng bạn vào thẻ nhớ tại đường dẫn `E:\Data\BruceLee\`.
-  3. Mở game và chơi (mặc định **Mức L1 — Siêu Mượt E72**, phím **Đấm: `5`**, **Đá: `*`**, bấm **`#`** trong trận để mở Menu Dev).
+  3. Mở game và chơi (mặc định **Mức L1 — Siêu Mượt E72**, phím **Đấm: `5`**, **Đá: `*`**, bấm phím **Gọi** hoặc **`#`** trong trận để mở Menu Dev).
 
 ---
 

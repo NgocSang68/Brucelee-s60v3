@@ -195,9 +195,9 @@ struct BLStorySlot {
     unsigned char pad[3];
 };
 
-// Persistent player profile & settings (saved to save.bin, magic 'BLP5' = 0x35504C42u)
+// Persistent player profile & settings (saved to save.bin, magic 'BLP6' = 0x36504C42u)
 struct BLProfile {
-    unsigned magic;              // 'BLP5' (0x35504C42u); BLApp_Init cleanly migrates 'BLP1'..'BLP4'
+    unsigned magic;              // 'BLP6' (0x36504C42u); BLApp_Init cleanly migrates 'BLP1'..'BLP5'
     int soundVol;                // 0..10 (default 5)
     int musicVol;                // 0..10 (default 5)
     int arcadeRounds;            // 0..3 -> 1/2/3/4 rounds to win
@@ -255,6 +255,9 @@ struct BLProfile {
     unsigned char cpsOpt;        // 0/1 = OFF (default), 2 = ON
     unsigned char sceneAnimOpt;  // 0/1 = OFF (default), 2 = ON
     unsigned char padV49[2];
+    // ---- v0.50.0 ('BLP6') persistent Dev Menu Intro & Outro selection per slot & character ----
+    unsigned char devIntro[2][15]; // 0 = AUTO (RNG), 1..nIntro = fixed intro for [slot][charIdx]
+    unsigned char devOutro[2][15]; // 0 = AUTO (RNG), 1..K_NUM_ALL_OUTROS = fixed outro for [slot][charIdx]
 };
 
 struct BLAppCallbacks {

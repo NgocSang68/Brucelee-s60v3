@@ -84,6 +84,7 @@ void CBruceAppUi::HandleCommandL(TInt aCommand)
     switch (aCommand)
         {
         case EEikCmdExit:
+        case EAknCmdExit:
         case EAknSoftkeyExit:
         case EAknSoftkeyBack:
             Exit();

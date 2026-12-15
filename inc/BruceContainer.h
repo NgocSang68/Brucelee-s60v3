@@ -31,7 +31,8 @@ private:
     void ConstructL(const TRect& aRect);
     void Draw(const TRect& aRect) const;
     static TInt TickCb(TAny* aPtr);
-    void Tick();
+    void TickL();
+    void PerformQuitL();
 
     // Startup, localization & profile persistence
     TInt LoadGuiResources();
@@ -88,6 +89,9 @@ private:
     void DevKey(TInt aNav);
     TInt DevOutroCount(TInt aSlot) const;
     const char* DevOutroName(TInt aSlot, TInt aIdx) const;
+    void SyncDevIntroOutroFromProfile(TInt aSlot);
+    void SaveDevIntroOutroToProfile(TInt aSlot);
+    void StartDevPreview(TInt aSlot, TInt aKind, TBool aKeepDevOpen);
     void ApplyDevOverrides();
     void SetQuality(TInt aQ);
     void ApplyGraphicsLevel(TInt aLevel, TBool aReloadArena);
@@ -148,6 +152,7 @@ private:
     TInt          iErr;
     TBool         iPaused;
     TBool         iQuitRequested;
+    TBool         iExiting;
 
     // 320x240 display, depth, static scene cache, and pause snapshot buffers
     TUint32*      iFb;            // 320x240 XRGB active render target
@@ -294,6 +299,7 @@ private:
 
     // Restored Dev Menu + Free Look + Perf Stats state
     TBool         iDev;
+    TBool         iDevPreviewLive; // ETrue while live Intro/Outro/Char preview plays behind transparent Dev Menu
     TInt          iDevSel;
     TInt          iPendingArena;
     TInt          iPendingChar[2];

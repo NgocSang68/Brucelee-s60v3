@@ -10,9 +10,12 @@ enum TLeave { ELeave };
 inline void* operator new(__SIZE_TYPE__ s, TLeave) { return ::operator new(s); }
 #define KErrNone 0
 #define KErrNotFound -1
+#define KErrCancel -3
 #define KErrNoMemory -4
-#define KErrCorrupt -20
+#define KErrNotSupported -5
 #define KErrNotReady -18
+#define KErrCorrupt -20
+#define KErrAbort -39
 #define KRequestPending 0x80000001
 #define _LIT(n,s) static const TDesC n(s)
 #define _L(s) TDesC(s)
@@ -42,7 +45,7 @@ struct TRequestStatus { TInt Int() const {return 0;} TRequestStatus& operator=(T
 struct RHeap { TInt Compress() { return 0; } TInt Available(TInt& aBiggest) const { aBiggest = 0; return 0; } };
 struct RChunk { TInt CreateLocal(TInt, TInt) { return KErrNoMemory; } TUint8* Base() const { return 0; } void Close() {} };
 struct User { static TInt LeaveIfError(TInt); static void* Alloc(TInt); static void* AllocL(TInt); static void* AllocZL(TInt); static void Free(void*); static void After(TInt); static void WaitForRequest(TRequestStatus&); static void ResetInactivityTime(); static RHeap& Heap(); };
-struct Mem { static void FillZ(void*,TInt); static void Copy(void*,const void*,TInt); static TInt Compare(const TUint8*,TInt,const TUint8*,TInt); };
+struct Mem { static void FillZ(void*,TInt); static void Fill(void*,TInt,TInt); static void Copy(void*,const void*,TInt); static TInt Compare(const TUint8*,TInt,const TUint8*,TInt); };
 namespace HALData { enum TAttribute { EMachineUid=0, ECPUSpeed, EMemoryRAM, EMemoryRAMFree }; }
 struct HAL { static TInt Get(HALData::TAttribute, TInt& aVal) { aVal = 0; return 0; } };
 enum TSeek { ESeekStart=0, ESeekCurrent, ESeekEnd };

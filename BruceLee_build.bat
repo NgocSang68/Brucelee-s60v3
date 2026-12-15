@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================
-rem BruceLee S60 v0.49.0 - build S60 3rd FP2 (.sisx)
+rem BruceLee S60 v0.51.0 - build S60 3rd FP2 (.sisx)
 rem   BruceLee_Lite_GCC15.sisx = Engine binary + icon + resources (~390 KB)
 rem                              (copy user-supplied game data to E:\Data\BruceLee\)
 rem   BruceLee_GCC15.sisx      = Optional full bundle (only built if data\ assets exist)
@@ -41,7 +41,7 @@ set "RES_GCC15=SKIP"
 
 echo.
 echo ============================================
-echo   BruceLee S60 v0.49.0 Build (S60v3 FP2)
+echo   BruceLee S60 v0.51.0 Build (S60v3 FP2)
 echo ============================================
 echo SDK:  %SDK%
 echo ROOT: %ROOT%
@@ -80,7 +80,7 @@ if "%BUILD_GCCE343%"=="1" (
 if "%BUILD_GCC15%"=="1" (
     set "TAG=GCC15"
     set "FLAGS=%FLAGS_GCC15%"
-    set "VERBUILD=49"
+    set "VERBUILD=51"
     set "USE15=1"
     call :buildone
     if errorlevel 1 (set "RES_GCC15=FAILED") else (set "RES_GCC15=OK")

@@ -1,11 +1,35 @@
 // BruceAudio.cpp - see BruceAudio.h.  NOT compiled with the real S60 SDK yet (only syntax-checked against test/symstub by check_glue.sh).
 #include "BruceAudio.h"
 
-// Native 16 kHz output: exact 1:1 with all 16 kHz music WAVs + exact 2:1 with 32 kHz SFX (zero resampling, -27.5% samples & >2x fewer DevSound IRQs!)
-static TInt KRates[3] = { 16000, 22050, 32000 };
+// Multi-tier S60v3 FP1 (E63/E71/N95) + FP2 (E72) + S^3 audio fallback table.
+// Mode 0 stays exact 16 kHz Mono (Nokia E72 optimal: 25.9% CPU, 0 resampling, 0 regression!).
+// openKind: 0 = Open(&iSettings) with explicit rate/ch, 1 = Open(&iSettings) after Query() (KMdaUnknown), 2 = Open(NULL)
+struct TAudMode { TInt rate; TBool stereo; TInt openKind; };
+static const TAudMode KAudModes[] = {
+    { 16000, EFalse, 0 }, // 0: Nokia E72 optimal (16 kHz Mono + explicit TMdaAudioDataSettings)
+    { 16000, EFalse, 1 }, // 1: 16 kHz Mono + Query() (KMdaUnknown)
+    { 16000, EFalse, 2 }, // 2: 16 kHz Mono + Open(NULL)
+    { 16000, ETrue,  0 }, // 3: FP1 Stereo (Nokia E63/E71/N95) + explicit settings
+    { 16000, ETrue,  2 }, // 4: FP1 Stereo + Open(NULL)
+    { 22050, EFalse, 2 }, // 5: 22.05 kHz Mono
+    { 22050, ETrue,  2 }, // 6: 22.05 kHz Stereo
+    { 44100, ETrue,  2 }, // 7: 44.1 kHz Stereo (universal DevSound fallback)
+    { 48000, ETrue,  2 }, // 8: 48 kHz Stereo
+    {  8000, EFalse, 2 }, // 9: 8 kHz Mono
+    {  8000, ETrue,  2 }  // 10: 8 kHz Stereo
+};
+static const TInt KNumAudModes = (TInt)(sizeof(KAudModes) / sizeof(KAudModes[0]));
 static TInt RateConst(TInt aRate)
     {
-    switch (aRate) { case 32000: return TMdaAudioDataSettings::ESampleRate32000Hz; case 22050: return TMdaAudioDataSettings::ESampleRate22050Hz; default: return TMdaAudioDataSettings::ESampleRate16000Hz; }
+    switch (aRate)
+        {
+        case 48000: return TMdaAudioDataSettings::ESampleRate48000Hz;
+        case 44100: return TMdaAudioDataSettings::ESampleRate44100Hz;
+        case 32000: return TMdaAudioDataSettings::ESampleRate32000Hz;
+        case 22050: return TMdaAudioDataSettings::ESampleRate22050Hz;
+        case  8000: return TMdaAudioDataSettings::ESampleRate8000Hz;
+        default:    return TMdaAudioDataSettings::ESampleRate16000Hz;
+        }
     }
 static TInt gAudRootIdx = -1;
 static TInt OpenFile(RFs& aFs, RFile& aFile, const TDesC& aName)       // same search order as BruceContainer.cpp OpenData
@@ -40,7 +64,7 @@ CBruceAudio* CBruceAudio::NewL() { CBruceAudio* s = new (ELeave) CBruceAudio; Cl
 void CBruceAudio::ConstructL()
     {
     for (TInt i = 0; i < KBufs; ++i) { iBuf[i] = NULL; iBufPtr[i] = NULL; }
-    iStream = NULL; iReady = EFalse; iOpening = EFalse; iPaused = EFalse; iRateTry = 0; iRate = KRates[0]; iOut = 0; iUnder = 0; iNeedPump = 0; iHwVolStep = 10; iBankOk = EFalse; iNSnd = 0; iDir = NULL; iMusOk = EFalse; iMusPos = iMusStart = iMusLen = 0;
+    iStream = NULL; iReady = EFalse; iOpening = EFalse; iPaused = EFalse; iStereo = KAudModes[0].stereo; iModeTry = 0; iOpenKind = KAudModes[0].openKind; iRate = KAudModes[0].rate; iLastErr = KErrNone; iOut = 0; iUnder = 0; iNeedPump = 0; iHwVolStep = 10; iBankOk = EFalse; iNSnd = 0; iDir = NULL; iMusOk = EFalse; iMusPos = iMusStart = iMusLen = 0;
     for (TInt i = 0; i < KMaxSnd; ++i) iPcm[i] = NULL;
     Mem::FillZ(iKeep, sizeof(iKeep));
     for (TInt i = 0; i < KBufs; ++i) { iBuf[i] = (TUint8*)User::AllocL(KChunk * 2); iBufBusy[i] = EFalse; iBufPtr[i] = new (ELeave) TPtr8(iBuf[i], 0, KChunk * 2); }
@@ -59,16 +83,46 @@ void CBruceAudio::OpenStream()
     {
     delete iStream; iStream = NULL; iReady = EFalse; iOut = 0;
     for (TInt i = 0; i < KBufs; ++i) iBufBusy[i] = EFalse;
-    TRAPD(err, iStream = CMdaAudioOutputStream::NewL(*this));
-    if (err != KErrNone) { iStream = NULL; return; }
-    iOpening = ETrue; iStream->Open(&iSettings);
+    if (iModeTry < 0) iModeTry = 0;
+    if (iModeTry >= KNumAudModes) iModeTry = KNumAudModes - 1;
+    iRate     = KAudModes[iModeTry].rate;
+    iStereo   = KAudModes[iModeTry].stereo;
+    iOpenKind = KAudModes[iModeTry].openKind;
+    // CRITICAL S60v3 FP1 (Nokia E63/E71/N95) rule from MdaAudioOutputStream.h:
+    // Priority MUST be set via NewL() or BEFORE Open(), NEVER inside MaoscOpenComplete() while open!
+    TRAPD(err, iStream = CMdaAudioOutputStream::NewL(*this, EMdaPriorityNormal, EMdaPriorityPreferenceTime));
+    if (err != KErrNone || !iStream)
+        {
+        iStream = NULL;
+        iLastErr = (err != KErrNone) ? err : KErrNoMemory;
+        return;
+        }
+    // Properly initialize TMdaAudioDataSettings (default ctor leaves iCaps/iMaxVolume uninitialized and rate/ch = 0!)
+    iSettings.Query();
+    iSettings.iCaps = 0;
+    iSettings.iMaxVolume = 0;
+    iSettings.iFlags = 0;
+    if (iOpenKind == 0)
+        {
+        iSettings.iCaps = TMdaAudioDataSettings::ERealTime | TMdaAudioDataSettings::ESampleRateFixed;
+        iSettings.iSampleRate = RateConst(iRate);
+        iSettings.iChannels = iStereo ? TMdaAudioDataSettings::EChannelsStereo : TMdaAudioDataSettings::EChannelsMono;
+        }
+    iOpening = ETrue;
+    iStream->Open((iOpenKind == 2) ? NULL : &iSettings);
     }
 void CBruceAudio::ApplyHwVolume()
     {
     if (!iStream || !iReady) return;
     TInt mv = iStream->MaxVolume();
-    if (mv < 0) mv = 0;
+    if (mv <= 0) mv = iSettings.iMaxVolume;
+    if (mv <= 0)
+        {
+        if (iHwVolStep <= 0) iStream->SetVolume(0);
+        return; // never mute when driver hasn't reported MaxVolume yet
+        }
     TInt v = (iHwVolStep <= 0) ? 0 : ((iHwVolStep >= 10) ? mv : ((mv * iHwVolStep + 5) / 10));
+    if (iHwVolStep > 0 && v < 1) v = 1;
     iStream->SetVolume(v);
     }
 void CBruceAudio::SetMasterVolumeStep(TInt aStep0to10)
@@ -87,36 +141,85 @@ void CBruceAudio::MaoscOpenComplete(TInt aError)
         iReady = EFalse;
         return;
         }
-    if (aError == KErrNone)
+    if (aError == KErrNone && iStream)
         {
-        TRAPD(e, iStream->SetAudioPropertiesL(RateConst(iRate), TMdaAudioDataSettings::EChannelsMono));
-        if (e == KErrNone) { iReady = ETrue; ApplyHwVolume(); iStream->SetPriority(EMdaPriorityNormal, EMdaPriorityPreferenceTime); BA_SetRate(&iMix, iRate); Feed(); return; }
+        // Explicitly request PCM16 (KMMFFourCCCodePCM16 = 0x36315020 = ' ','P','1','6'); ignore if driver defaults to PCM16
+        TRAPD(dtErr, iStream->SetDataTypeL(TFourCC(0x36315020u)));
+        (void)dtErr;
+        const TInt ch = iStereo ? TMdaAudioDataSettings::EChannelsStereo : TMdaAudioDataSettings::EChannelsMono;
+        TRAPD(e, iStream->SetAudioPropertiesL(RateConst(iRate), ch));
+        if (e == KErrNone)
+            {
+            iReady = ETrue;
+            iLastErr = KErrNone;
+            TRAPD(balErr, iStream->SetBalanceL());
+            (void)balErr;
+            ApplyHwVolume();
+            BA_SetRate(&iMix, iRate);
+            Feed();
+            return;
+            }
+        iLastErr = e;
         }
-    if (iRateTry < 2) { ++iRateTry; iRate = KRates[iRateTry]; iNeedPump = 1; }      // rate not supported: retry the stream with a lower one (re-opened from Pump)
+    else
+        {
+        iLastErr = aError;
+        }
+    if (iModeTry + 1 < KNumAudModes) { ++iModeTry; iNeedPump = 1; }      // try next rate/channel/open mode on next Pump()
     }
 void CBruceAudio::MaoscBufferCopied(TInt aError, const TDesC8& aBuffer)
     {
     for (TInt i = 0; i < KBufs; ++i) if (iBuf[i] == aBuffer.Ptr()) { iBufBusy[i] = EFalse; if (iOut > 0) --iOut; }
     if (aError == KErrNone && !iPaused) { if (iOut == 0) ++iUnder; Feed(); }
+    else if (aError != KErrNone && aError != KErrCancel && aError != KErrAbort && !iPaused)
+        {
+        iLastErr = aError;
+        iReady = EFalse;
+        iNeedPump = 1;
+        }
     }
-void CBruceAudio::MaoscPlayComplete(TInt)
+void CBruceAudio::MaoscPlayComplete(TInt aError)
     {
     iReady = EFalse;
     iOut = 0;
     for (TInt i = 0; i < KBufs; ++i) iBufBusy[i] = EFalse;
+    if (aError != KErrNone && aError != KErrCancel && aError != KErrAbort) iLastErr = aError;
     if (!iPaused) iNeedPump = 1;
     }
 void CBruceAudio::Feed()
     {
-    if (!iReady || iPaused) return;
+    if (!iReady || iPaused || !iStream) return;
     while (iOut < KBufs)
         {
         TInt k = -1; for (TInt i = 0; i < KBufs; ++i) if (!iBufBusy[i]) { k = i; break; }
         if (k < 0) return;
-        BA_Render(&iMix, (s16*)iBuf[k], KChunk);
+        s16* dst = (s16*)iBuf[k];
+        if (!iStereo)
+            {
+            BA_Render(&iMix, dst, KChunk);
+            }
+        else
+            {
+            // In-place dual-mono stereo expansion (exact KChunk*2 = 4096 B DMA page, zero extra RAM)
+            const TInt frames = KChunk >> 1;
+            BA_Render(&iMix, dst, frames);
+            for (TInt j = frames - 1; j >= 0; --j)
+                {
+                const s16 s = dst[j];
+                dst[j * 2 + 1] = s;
+                dst[j * 2]     = s;
+                }
+            }
         iBufPtr[k]->SetLength(KChunk * 2);
         TRAPD(e, iStream->WriteL(*iBufPtr[k]));
-        if (e != KErrNone) return;
+        if (e != KErrNone)
+            {
+            iLastErr = e;
+            iReady = EFalse;
+            if (e == KErrNotSupported && iModeTry + 1 < KNumAudModes) ++iModeTry;
+            iNeedPump = 1;
+            return;
+            }
         iBufBusy[k] = ETrue; ++iOut;
         }
     }

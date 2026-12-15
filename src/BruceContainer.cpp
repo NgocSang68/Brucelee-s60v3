@@ -394,6 +394,7 @@ void CBruceContainer::ConstructL(const TRect& aRect)
     iErr = KErrNone;
     iPaused = EFalse;
     iQuitRequested = EFalse;
+    iExiting = EFalse;
     iFrameIs16 = EFalse;
     iBgValid = EFalse;
     iStable = 0;
@@ -491,6 +492,7 @@ void CBruceContainer::ConstructL(const TRect& aRect)
     iTrainHoldMs = 0;
 
     iDev = EFalse;
+    iDevPreviewLive = EFalse;
     iDevSel = 0;
     iPendingArena = -1;
     iPendingChar[0] = iPendingChar[1] = -1;
@@ -1456,8 +1458,7 @@ TInt CBruceContainer::LoadFighter(TInt aSlot, TInt aCharIdx)
     iModelData[aSlot] = d;
     iModel[aSlot] = nm;
     iCharIdx[aSlot] = aCharIdx;
-    iDevIntroSel[aSlot] = 0;
-    iDevOutroSel[aSlot] = 0;
+    SyncDevIntroOutroFromProfile(aSlot);
     BL4_PoseBind(&iModel[aSlot], &iPose[aSlot]);
     // Initialize authentic CConstrainedParticleSystem hair/sash/beard physics rig (PHY1 chunk)
     BL4_CPS_Init(&iCps[aSlot], &iModel[aSlot]);
@@ -1698,6 +1699,7 @@ void CBruceContainer::StartFightMatch(const BLMatchReq& aReq)
     iFightActive = EFalse;
     iFightPaused = EFalse;
     iDev = EFalse;
+    iDevPreviewLive = EFalse;
     iBenchState = 0;
     iFreeLook = EFalse;
     iFreeKeys = 0;
@@ -1759,6 +1761,7 @@ void CBruceContainer::AbortFightMatch()
     iFightPaused = EFalse;
     iReplayBgActive = EFalse;
     iDev = EFalse;
+    iDevPreviewLive = EFalse;
     iBenchState = 0;
     iFreeLook = EFalse;
     iFreeKeys = 0;
@@ -2116,6 +2119,79 @@ const char* CBruceContainer::DevOutroName(TInt aSlot, TInt aIdx) const
     return (k >= 0 && k < n) ? list[k] : "AUTO (RNG)";
     }
 
+void CBruceContainer::SyncDevIntroOutroFromProfile(TInt aSlot)
+    {
+    if (aSlot < 0 || aSlot > 1) return;
+    TInt cIdx = (iCharIdx[aSlot] >= 0 && iCharIdx[aSlot] < 15) ? iCharIdx[aSlot] : 0;
+    TInt ci = KListIdx[cIdx];
+    TInt nIn = 1 + KFightChars[ci].nIntro;
+    TInt nOut = DevOutroCount(aSlot);
+    TInt svIn = (TInt)iApp.prof.devIntro[aSlot][cIdx];
+    TInt svOut = (TInt)iApp.prof.devOutro[aSlot][cIdx];
+    iDevIntroSel[aSlot] = (svIn >= 0 && svIn < nIn) ? svIn : 0;
+    iDevOutroSel[aSlot] = (svOut >= 0 && svOut < nOut) ? svOut : 0;
+    }
+
+void CBruceContainer::SaveDevIntroOutroToProfile(TInt aSlot)
+    {
+    if (aSlot < 0 || aSlot > 1) return;
+    TInt cIdx = (iCharIdx[aSlot] >= 0 && iCharIdx[aSlot] < 15) ? iCharIdx[aSlot] : 0;
+    unsigned char vIn = (unsigned char)((iDevIntroSel[aSlot] >= 0 && iDevIntroSel[aSlot] < 255) ? iDevIntroSel[aSlot] : 0);
+    unsigned char vOut = (unsigned char)((iDevOutroSel[aSlot] >= 0 && iDevOutroSel[aSlot] < 255) ? iDevOutroSel[aSlot] : 0);
+    iApp.prof.devIntro[aSlot][cIdx] = vIn;
+    iApp.prof.devOutro[aSlot][cIdx] = vOut;
+    // Sync sibling outfits of the same character (Bruce 1..4, Lo Ming 1..2, Chief 1..2) so saved intro/outro sticks across Story/Arcade outfits!
+    if (cIdx >= 0 && cIdx <= 3)
+        {
+        for (TInt k = 0; k <= 3; ++k) { iApp.prof.devIntro[aSlot][k] = vIn; iApp.prof.devOutro[aSlot][k] = vOut; }
+        }
+    else if (cIdx == 8 || cIdx == 9)
+        {
+        for (TInt k = 8; k <= 9; ++k) { iApp.prof.devIntro[aSlot][k] = vIn; iApp.prof.devOutro[aSlot][k] = vOut; }
+        }
+    else if (cIdx == 13 || cIdx == 14)
+        {
+        for (TInt k = 13; k <= 14; ++k) { iApp.prof.devIntro[aSlot][k] = vIn; iApp.prof.devOutro[aSlot][k] = vOut; }
+        }
+    SaveProfile(iApp.prof);
+    }
+
+void CBruceContainer::StartDevPreview(TInt aSlot, TInt aKind, TBool aKeepDevOpen)
+    {
+    if (!iFightOk || aSlot < 0 || aSlot > 1) return;
+    iSimPause = EFalse;
+    iManual[0] = iManual[1] = 0;
+    ApplyDevOverrides();
+    if (iAudio)
+        {
+        iAudio->StopFightSfx();
+        iAudio->SetFightSfxPaused(EFalse);
+        }
+    if (aKind == 0)
+        BF_PlayIntroNow(&iBF, aSlot, iBF.forceIntro[aSlot], (TUint32)iSimMs);
+    else
+        BF_PlayOutroNow(&iBF, aSlot, iBF.forceOutro[aSlot], (TUint32)iSimMs);
+    BF_SetDevPreviewHold(&iBF, aKeepDevOpen ? 1 : 0);
+    iDevPreviewLive = aKeepDevOpen;
+    BCamDrv_Reset(&iAcDrv);
+    ApplyAnimChanges();
+    for (TInt sl = 0; sl < 2; ++sl) if (iClipBuf[sl]) iFrame16[sl] = iBF.f[sl].fp16;
+    BL4_CPS_Reset(&iCps[0]);
+    BL4_CPS_Reset(&iCps[1]);
+    iBgValid = EFalse;
+    iStable = 0;
+    iHaveLast = EFalse;
+    if (!aKeepDevOpen)
+        {
+        iDev = EFalse;
+        if (iFightActive && iArena >= 0 && iLoadedArenaMaxTex != iArenaMaxTex && iPendingArena < 0)
+            iPendingArena = iArena;
+        ReleaseGameKeys();
+        BF_ClearInput(&iBF, 0);
+        BF_ClearInput(&iBF, 1);
+        }
+    }
+
 void CBruceContainer::ApplyDevOverrides()
     {
     if (!iFightOk) return;
@@ -2224,6 +2300,7 @@ void CBruceContainer::EnterFightPause()
     BF_ClearInput(&iBF, 0);
     BF_ClearInput(&iBF, 1);
     iDev = EFalse;
+    iDevPreviewLive = EFalse;
     iBenchState = 0;
     iFreeLook = EFalse;
     iFreeKeys = 0;
@@ -2244,6 +2321,7 @@ void CBruceContainer::OpenDevMenu()
     iFreeKeys = 0;
     iFreeLook = EFalse;
     iDev = ETrue;
+    iDevPreviewLive = EFalse;
     if (iAudio) iAudio->SetFightSfxPaused(ETrue);
     iHaveLast = EFalse;
     }
@@ -2251,6 +2329,22 @@ void CBruceContainer::OpenDevMenu()
 void CBruceContainer::CloseDevMenu()
     {
     iDev = EFalse;
+    if (iDevPreviewLive)
+        {
+        iDevPreviewLive = EFalse;
+        if (iFightOk && iBF.devPreview)
+            {
+            if (iAudio) iAudio->StopFightSfx();
+            BF_EndDevPreview(&iBF, (TUint32)iSimMs);
+            BCamDrv_Reset(&iAcDrv);
+            ApplyAnimChanges();
+            for (TInt sl = 0; sl < 2; ++sl) if (iClipBuf[sl]) iFrame16[sl] = iBF.f[sl].fp16;
+            BL4_CPS_Reset(&iCps[0]);
+            BL4_CPS_Reset(&iCps[1]);
+            iBgValid = EFalse;
+            iStable = 0;
+            }
+        }
     if (iFightActive && iArena >= 0 && iLoadedArenaMaxTex != iArenaMaxTex && iPendingArena < 0)
         {
         iPendingArena = iArena;
@@ -2327,6 +2421,8 @@ void CBruceContainer::DevAdjust(TInt aItem, TInt aDir)
                     iFreeZ    = 112 * 65536;
                     }
                 iDev = EFalse;
+                iDevPreviewLive = EFalse;
+                if (iFightOk && iBF.devPreview) BF_EndDevPreview(&iBF, (TUint32)iSimMs);
                 if (iAudio && !iFightPaused && !iSimPause) iAudio->SetFightSfxPaused(EFalse);
                 }
             break;
@@ -2335,9 +2431,10 @@ void CBruceContainer::DevAdjust(TInt aItem, TInt aDir)
             if (iAudio && !iDev) iAudio->SetFightSfxPaused(iSimPause);
             break;
         case 11: // RESTART
+            iDevPreviewLive = EFalse;
             SetupFighters();
             break;
-        case 12: // P1 INTRO (L/R changes override; OK plays live with original camera)
+        case 12: // P1 INTRO (L/R saves & previews live behind transparent Dev Menu; OK plays full-screen without Dev Menu!)
         case 13: // P2 INTRO
             {
             TInt s = aItem - 12;
@@ -2346,23 +2443,16 @@ void CBruceContainer::DevAdjust(TInt aItem, TInt aDir)
             if (aDir)
                 {
                 iDevIntroSel[s] = (iDevIntroSel[s] + aDir + n) % n;
-                ApplyDevOverrides();
+                SaveDevIntroOutroToProfile(s);
+                StartDevPreview(s, 0, ETrue);
                 }
             else if (iFightOk)
                 {
-                iSimPause = EFalse;
-                iManual[0] = iManual[1] = 0;
-                ApplyDevOverrides();
-                BF_PlayIntroNow(&iBF, s, iBF.forceIntro[s], (TUint32)iSimMs);
-                BCamDrv_Reset(&iAcDrv);
-                ApplyAnimChanges();
-                BL4_CPS_Reset(&iCps[0]);
-                BL4_CPS_Reset(&iCps[1]);
-                CloseDevMenu();
+                StartDevPreview(s, 0, EFalse);
                 }
             break;
             }
-        case 14: // P1 OUTRO (L/R switches outro; OK plays live with original animated camera!)
+        case 14: // P1 OUTRO (L/R saves & previews live behind transparent Dev Menu; OK plays full-screen without Dev Menu!)
         case 15: // P2 OUTRO
             {
             TInt s = aItem - 14;
@@ -2370,19 +2460,12 @@ void CBruceContainer::DevAdjust(TInt aItem, TInt aDir)
             if (aDir)
                 {
                 iDevOutroSel[s] = (iDevOutroSel[s] + aDir + n) % n;
-                ApplyDevOverrides();
+                SaveDevIntroOutroToProfile(s);
+                StartDevPreview(s, 1, ETrue);
                 }
             else if (iFightOk)
                 {
-                iSimPause = EFalse;
-                iManual[0] = iManual[1] = 0;
-                ApplyDevOverrides();
-                BF_PlayOutroNow(&iBF, s, iBF.forceOutro[s], (TUint32)iSimMs);
-                BCamDrv_Reset(&iAcDrv);
-                ApplyAnimChanges();
-                BL4_CPS_Reset(&iCps[0]);
-                BL4_CPS_Reset(&iCps[1]);
-                CloseDevMenu();
+                StartDevPreview(s, 1, EFalse);
                 }
             break;
             }
@@ -2390,6 +2473,13 @@ void CBruceContainer::DevAdjust(TInt aItem, TInt aDir)
         case 17: // P2 CLIP
             {
             TInt s = aItem - 16;
+            if (iDevPreviewLive && iFightOk && iBF.devPreview)
+                {
+                iDevPreviewLive = EFalse;
+                BF_EndDevPreview(&iBF, (TUint32)iSimMs);
+                BCamDrv_Reset(&iAcDrv);
+                ApplyAnimChanges();
+                }
             if (!aDir) { iManual[s] = 0; iSeenSeq[s] = 0xFFFFFFFFu; iPrevHave[s] = 0; }
             else { iManual[s] = 1; iPendingClip[s] = aDir; }
             break;
@@ -2478,7 +2568,7 @@ void CBruceContainer::DrawDevMenu()
     const char* sOn   = (lg == BLLANG_VI) ? "B\xE1\xBA\xACT" : (lg == BLLANG_ID ? "AKTIF" : "ON");
     const char* sOff  = (lg == BLLANG_VI) ? "T\xE1\xBA\xAET" : (lg == BLLANG_ID ? "MATI"  : "OFF");
     const char* sLock = (lg == BLLANG_VI) ? "\xC4\x90\xC3\x83 KH\xC3\x93" "A [T/P:Reset]" : (lg == BLLANG_ID ? "TERKUNCI [K/K:Reset]" : "LOCKED [L/R:Reset]");
-    const char* sTitle  = (lg == BLLANG_VI) ? "MENU DEV (v0.49.0)" : (lg == BLLANG_ID ? "MENU DEV (v0.49.0)" : "DEV MENU (v0.49.0)");
+    const char* sTitle  = (lg == BLLANG_VI) ? "MENU DEV (v0.51.0)" : (lg == BLLANG_ID ? "MENU DEV (v0.51.0)" : "DEV MENU (v0.51.0)");
     const char* sBench  = (lg == BLLANG_VI) ? "[OK:Ch\xE1\xBA\xA1y H\xE1\xBA\xBFt]" : (lg == BLLANG_ID ? "[OK:Mulai]" : "[OK:Run All]");
     const char* sAutoP  = (lg == BLLANG_VI) ? "T\xE1\xBB\xB0 \xC4\x90\xE1\xBB\x98NG [OK:Xem]" : (lg == BLLANG_ID ? "AUTO [OK:Putar]" : "AUTO  [OK:Play]");
     const char* sGameC  = (lg == BLLANG_VI) ? "M\xE1\xBA\xB6" "C \xC4\x90\xE1\xBB\x8ANH < >" : (lg == BLLANG_ID ? "GAME < >" : "GAME  < >");
@@ -2490,7 +2580,7 @@ void CBruceContainer::DrawDevMenu()
 
     if (iFrameIs16) Expand16To32();
     BLC_BeginFrame(&iCanvas, (unsigned*)iFb);
-    BLC_DrawRect(&iCanvas, 16, 12, 448, 296, 0, 0, 0, 215);
+    BLC_DrawRect(&iCanvas, 16, 12, 448, 296, 0, 0, 0, 110);
     BLC_DrawRect(&iCanvas, 16, 12, 448, 2, 255, 220, 0, 255);
     BLC_DrawRect(&iCanvas, 16, 306, 448, 2, 255, 220, 0, 255);
     BLC_DrawTextBox(&iCanvas, 0, sTitle, 26, 16, 428, 22, BLTXT_CENTER, BLTXT_SHADOW, 0, 255, 220, 0, 255, 0, 0);
@@ -2506,7 +2596,7 @@ void CBruceContainer::DrawDevMenu()
         TInt i = top + r;
         float ry = 42.0f + (float)r * 23.5f;
         TBool sel = (i == iDevSel);
-        if (sel) BLC_DrawRect(&iCanvas, 22, ry, 436, 22, 255, 220, 0, 58);
+        if (sel) BLC_DrawRect(&iCanvas, 22, ry, 436, 22, 255, 220, 0, 78);
 
         char val[64];
         val[0] = 0;
@@ -2706,7 +2796,25 @@ void CBruceContainer::DrawInfoOverlay()
     o = PutStr(o, " L"); o = PutNum(o, iGfxLevel);
     o = PutStr(o, iFrameIs16 ? " 16B " : " 32B ");
     o = PutStr(o, (iLastDispMode == EColor64K) ? "64K" : "16M");
-    o = PutStr(o, " SH:"); PutStr(o, iShadows ? "ON" : "OFF");
+    o = PutStr(o, " SH:"); o = PutStr(o, iShadows ? "ON" : "OFF");
+    if (iAudio)
+        {
+        o = PutStr(o, " A:");
+        if (iAudio->Ready())
+            {
+            o = PutNum(o, iAudio->Rate() / 1000);
+            o = PutStr(o, iAudio->Stereo() ? "S" : "M");
+            if (!iAudio->BankOk()) PutStr(o, "!");
+            }
+        else if (iAudio->LastErr() != KErrNone)
+            {
+            o = PutStr(o, "E"); PutNum(o, iAudio->LastErr());
+            }
+        else
+            {
+            PutStr(o, "WAIT");
+            }
+        }
 
     const TInt scrY0 = 33, scrH = 24;
     if (iFrameIs16)
@@ -2876,6 +2984,7 @@ void CBruceContainer::StartAutoBench()
     if (!iFightOk || !iFightActive) return;
     ReleaseGameKeys();
     iDev = EFalse;
+    iDevPreviewLive = EFalse;
     iFreeLook = EFalse;
     iFreeKeys = 0;
     iCamLockMode = 0;
@@ -3750,7 +3859,12 @@ TKeyResponse CBruceContainer::OfferKeyEventL(const TKeyEvent& aKeyEvent, TEventC
     BLNavKey nk = KeyCodeToNav(kc, sc, zeroBack, fiveOk);
     if (iApp.screen == BLSCR_PAUSE && iAppMs < iPauseGuardUntilMs && (nk == BLKEY_OK || nk == BLKEY_BACK))
         return EKeyWasConsumed;
-    if (nk != BLKEY_NONE) { BLApp_OnKey(&iApp, nk); return EKeyWasConsumed; }
+    if (nk != BLKEY_NONE)
+        {
+        BLApp_OnKey(&iApp, nk);
+        if (iQuitRequested) PerformQuitL();
+        return EKeyWasConsumed;
+        }
     return EKeyWasNotConsumed;
     }
 
@@ -3836,7 +3950,8 @@ void CBruceContainer::MakePose(TInt aSlot)
 
 TBool CBruceContainer::AnimCamera(TInt aEye[3], TInt aTgt[3], TInt& aFocal)
     {
-    if (!iFightOk || !iCams || !iCamMap || !iBF.mActive || iFreeLook || iCamLockMode != 0) { BCamDrv_Reset(&iAcDrv); return EFalse; }
+    const TBool devPrevCam = (iDev && iBF.devPreview);
+    if (!iFightOk || !iCams || !iCamMap || !iBF.mActive || (!devPrevCam && (iFreeLook || iCamLockMode != 0))) { BCamDrv_Reset(&iAcDrv); return EFalse; }
     iAcSet[0] = SetIndex(KFightChars[KListIdx[iCharIdx[0]]].set);
     iAcSet[1] = SetIndex(KFightChars[KListIdx[iCharIdx[1]]].set);
     TInt foc16 = 0;
@@ -3857,7 +3972,8 @@ void CBruceContainer::UpdateCamera(TInt aDt)
         { iCs[0] = p0x; iCs[1] = p0y; iCs[2] = p1x; iCs[3] = p1y; }
     iCsState = iBF.mState;
     TInt ae[3], at[3], af = 0;
-    const TBool isAnimCam = (!iFreeLook && iCamLockMode == 0) && AnimCamera(ae, at, af);
+    const TBool devPrevCam = (iDev && iBF.devPreview);
+    const TBool isAnimCam = (devPrevCam || (!iFreeLook && iCamLockMode == 0)) && AnimCamera(ae, at, af);
     if (iWasAnimCam && !isAnimCam)
         {
         // Snap tracking camera anchor straight to fighters when leaving grab/finisher/intro camera (prevents empty-arena swing!)
@@ -3927,7 +4043,30 @@ void CBruceContainer::UpdateCamera(TInt aDt)
     TInt eye[3], tgt[3];
     // Original Android 480x320 (3:2) 55 deg VFOV = 76.0 deg HFOV; on E72 320x240 (4:3), focal=205 preserves the exact 76.0 deg HFOV!
     TInt focal = 205;
-    if (iFreeLook)
+    if (devPrevCam)
+        {
+        if (isAnimCam)
+            {
+            const TInt animFz = BL4_SceneFloorAt(&iScene, iAcDrv.dx, iAcDrv.dy);
+            for (TInt i = 0; i < 3; ++i) { eye[i] = ae[i]; tgt[i] = at[i]; }
+            eye[2] += animFz; tgt[2] += animFz;
+            focal = af;
+            }
+        else
+            {
+            // Clean front-facing studio fallback when a previewed cross-character outro has no camera track
+            const TInt pSlot = (iBF.mVisible[1] && !iBF.mVisible[0]) ? 1 : 0;
+            const TInt px = iBF.f[pSlot].pos[0], py = iBF.f[pSlot].pos[1];
+            const TInt pFz = BL4_SceneFloorAt(&iScene, px, py);
+            const TInt sy = BL4_Sin(iBF.f[pSlot].yaw & 1023), cy = BL4_Cos(iBF.f[pSlot].yaw & 1023);
+            // Fighter faces (sin(yaw), -cos(yaw)); place camera 210 cm directly in front of the fighter!
+            tgt[0] = px; tgt[1] = py; tgt[2] = pFz + 95 * 65536;
+            eye[0] = px + 210 * sy;
+            eye[1] = py - 210 * cy;
+            eye[2] = pFz + 108 * 65536;
+            }
+        }
+    else if (iFreeLook)
         {
         if (iFreeKeys & 1)   iCamYaw -= aDt * 16777;
         if (iFreeKeys & 2)   iCamYaw += aDt * 16777;
@@ -4032,7 +4171,8 @@ void CBruceContainer::Render3dFightScene(TInt aDt, TBool aReplayMode)
     // Authentic CConstrainedParticleSystem hair/sash/beard physics (Shen Lo, Chief V2, The Master)
     if (iCpsEnabled)
         {
-        const TInt stepDt = aReplayMode ? (aDt >> 1) : ((iSimPause || iDev) ? 0 : (aDt > 65 ? 65 : aDt));
+        const TBool devCpsLive = (iDev && iDevPreviewLive && iBF.devPreview && !iSimPause);
+        const TInt stepDt = aReplayMode ? (aDt >> 1) : ((iSimPause || (iDev && !devCpsLive)) ? 0 : (aDt > 65 ? 65 : aDt));
         for (TInt s = 0; s < 2; ++s)
             {
             if (iCps[s].active)
@@ -4255,21 +4395,33 @@ void CBruceContainer::Render3dFightScene(TInt aDt, TBool aReplayMode)
         }
     }
 
-TInt CBruceContainer::TickCb(TAny* aPtr)
+void CBruceContainer::PerformQuitL()
     {
-    static_cast<CBruceContainer*>(aPtr)->Tick();
-    return ETrue;
+    if (iExiting) return;
+    iExiting = ETrue;
+    iQuitRequested = EFalse;
+    StopLoop();
+    if (iAudio) { iAudio->StopAll(); iAudio->SetPaused(ETrue); }
+    if (iScreen) { delete iScreen; iScreen = NULL; }
+    // CRITICAL Symbian OS rule: CEikAppUi::Exit() terminates via CBaActiveScheduler::Exit() -> User::Leave(KLeaveExit) (-1003).
+    // NEVER wrap HandleCommandL(EEikCmdExit) inside TRAPD — let KLeaveExit unwind cleanly to CBaActiveScheduler!
+    iEikonEnv->EikAppUi()->HandleCommandL(EEikCmdExit);
     }
 
-void CBruceContainer::Tick()
+TInt CBruceContainer::TickCb(TAny* aPtr)
     {
-    if (iPaused) return;
+    CBruceContainer* c = static_cast<CBruceContainer*>(aPtr);
+    if (c->iExiting || c->iPaused) return EFalse;
+    c->TickL();
+    return (c->iExiting || c->iPaused) ? EFalse : ETrue;
+    }
+
+void CBruceContainer::TickL()
+    {
+    if (iExiting || iPaused) return;
     if (iQuitRequested)
         {
-        iQuitRequested = EFalse;
-        StopLoop();
-        TRAPD(ignoreErr, iEikonEnv->EikAppUi()->HandleCommandL(EEikCmdExit));
-        (void)ignoreErr;
+        PerformQuitL();
         return;
         }
     if (iState == ELoading)
@@ -4364,16 +4516,24 @@ void CBruceContainer::Tick()
             iHaveLast = EFalse;
             }
         TBool charSwapped = EFalse;
+        TInt swappedSlot = -1;
         for (TInt s = 0; s < 2; ++s)
             {
             if (iPendingChar[s] >= 0)
                 {
                 TInt cIdx = iPendingChar[s];
                 iPendingChar[s] = -1;
-                if (LoadFighter(s, cIdx) == KErrNone) charSwapped = ETrue;
+                if (LoadFighter(s, cIdx) == KErrNone) { charSwapped = ETrue; swappedSlot = s; }
                 }
             }
-        if (charSwapped) { SetupFighters(); iHaveLast = EFalse; }
+        if (charSwapped)
+            {
+            iDevPreviewLive = EFalse;
+            SetupFighters();
+            // Focus camera directly on the newly changed fighter (P2 when P2 CHAR changes, P1 when P1 CHAR changes!) behind transparent Dev Menu
+            if (iDev && swappedSlot >= 0) StartDevPreview(swappedSlot, 0, ETrue);
+            iHaveLast = EFalse;
+            }
         for (TInt s = 0; s < 2; ++s)
             {
             if (iPendingClip[s] != 0)
@@ -4391,6 +4551,19 @@ void CBruceContainer::Tick()
                 {
                 iPulseTimer[p] -= dt;
                 if (iPulseTimer[p] <= 0) GameKey(p, EFalse);
+                }
+            }
+
+        if (iDev && iBenchState == 0 && !iSimPause)
+            {
+            if (iSceneAnim) iSceneMs += gameDt;
+            if (iDevPreviewLive && iBF.devPreview)
+                {
+                iSimMs += gameDt;
+                BF_Update(&iBF, (TUint32)iSimMs);
+                ApplyAnimChanges();
+                for (TInt sl = 0; sl < 2; ++sl)
+                    if (iClipBuf[sl] && !iManual[sl]) iFrame16[sl] = iBF.f[sl].fp16;
                 }
             }
 

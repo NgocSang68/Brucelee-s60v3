@@ -104,7 +104,7 @@ struct BFWorld {
     int txt[4]; u32 txtT[4]; int nTxt;                  /* text events launched since the app last cleared nTxt */
     int fIntro[2][6], nIntro[2], fVic[2][6], nVic[2], fDef[2]; u32 mRng;   /* free animation indices (BF_SetFree) */
     int forceIntro[2], forceOutro[2];                   /* Dev Menu overrides: -1 = AUTO (RNG), else BFSet anim index */
-    int devPreview, devSavedState; s32 devSavedPos[2][2]; int devSavedYaw[2];
+    int devPreview, devPreviewHold, devSavedState; s32 devSavedPos[2][2]; int devSavedYaw[2];
     int mHealth0[2];                                    /* health at the start of the state (HUD) */
     u32 hitTime; int nHits;                              /* time of the last successful hit, number of hits so far (camera shake) */
     int mSkip;                                          /* ConsumeSkipEvent */
@@ -133,6 +133,8 @@ void BF_SetAI(BFWorld* w, int slot, const BAITree* tree, const BFProfile* prof, 
 void BF_ForceAnim(BFWorld* w, int slot, const char* animName, u32 now);                                 /* TrainingSetStep dummy_start_anim */
 void BF_PlayIntroNow(BFWorld* w, int slot, int animIdx, u32 now);                                       /* Dev Menu live Intro preview with camera (returns to fight) */
 void BF_PlayOutroNow(BFWorld* w, int slot, int animIdx, u32 now);                                       /* Dev Menu live Outro preview with camera (returns to fight) */
+void BF_SetDevPreviewHold(BFWorld* w, int hold);                                                        /* 1 = hold preview frame at end while Dev Menu stays open */
+void BF_EndDevPreview(BFWorld* w, u32 now);                                                             /* cleanly exit an active Dev Menu preview back to BM_FIGHT */
 void BF_StartReplay(BFWorld* w, u32 now);                                                               /* CBeatEmUpGame::SetState(6) - 0.5x slow-motion 3D replay */
 void BF_UpdateReplay(BFWorld* w, u32 now);                                                              /* CFighter::SetReplayCurrentTime + BasicUpdate at 0.5x */
 #endif

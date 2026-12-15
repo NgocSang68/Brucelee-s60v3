@@ -96,7 +96,7 @@ int main() {
 
     BLApp app;
     BLApp_Init(&app, &cv, &tex, &gui, &langEn, &cb, 0, 0, 100);
-    CHECK(app.prof.magic == 0x35504C42u, "fresh profile magic is BLP5");
+    CHECK(app.prof.magic == 0x36504C42u, "fresh profile magic is BLP6");
     CHECK(app.prof.gfxPreset == 1, "fresh default gfxPreset is L1");
     CHECK(app.prof.shadowOpt == 1, "fresh default shadowOpt is OFF (1)");
     CHECK(app.prof.cpsOpt == 1, "fresh default cpsOpt is OFF (1)");
@@ -106,7 +106,7 @@ int main() {
     CHECK(log.lastGfx == 1 && log.lastSh == 1 && log.lastCps == 1 && log.lastScAnim == 1,
           "BLApp_Init fires all 4 graphics/effects callbacks with L1 + all OFF");
 
-    // 2b. Simulate BLP4 save (4 bytes shorter than BLP5) with v0.48 default Kick='0' -> clean migration to BLP5 + Kick='*'
+    // 2b. Simulate BLP4 save (64 bytes shorter than BLP6) with v0.48 default Kick='0' -> clean migration to BLP6 + Kick='*'
     {
         BLProfile blp4;
         BLApp_DefaultProfile(&blp4);
@@ -116,10 +116,10 @@ int main() {
         blp4.gfxPreset = 4;
         blp4.shadowOpt = 2;
         blp4.keyMap[BLACT_KICK] = '0'; // v0.48 default Kick
-        int blp4Len = (int)sizeof(BLProfile) - 4;
+        int blp4Len = (int)sizeof(BLProfile) - 64;
         BLApp appMig;
         BLApp_Init(&appMig, &cv, &tex, &gui, &langVi, &cb, &blp4, blp4Len, 200);
-        CHECK(appMig.prof.magic == 0x35504C42u, "BLP4 migrates cleanly to BLP5");
+        CHECK(appMig.prof.magic == 0x36504C42u, "BLP4 migrates cleanly to BLP6");
         CHECK(appMig.prof.totalWins == 42 && appMig.prof.language == BLLANG_VI, "BLP4 migration preserves stats & language");
         CHECK(appMig.prof.gfxPreset == 4 && appMig.prof.shadowOpt == 2, "BLP4 migration preserves gfxPreset & shadowOpt");
         CHECK(appMig.prof.cpsOpt == 1 && appMig.prof.sceneAnimOpt == 1, "BLP4 migration defaults new cpsOpt/sceneAnimOpt OFF");

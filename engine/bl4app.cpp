@@ -184,7 +184,7 @@ const char* BLApp_KeyName(int kc) {
 
 void BLApp_DefaultProfile(BLProfile* p) {
     m_zero(p, (unsigned)sizeof(*p));
-    p->magic = 0x35504C42u; // 'BLP5'
+    p->magic = 0x36504C42u; // 'BLP6'
     p->soundVol = 5;
     p->musicVol = 5;
     p->arcadeRounds = 0;
@@ -776,16 +776,18 @@ void BLApp_Init(BLApp* a, BLCanvas* cv, BLGuiTexPack* tex, const BLGuiRes* gui, 
     if (savedData && savedLen >= 4) {
         unsigned magic = 0;
         m_copy(&magic, savedData, 4);
-        if (magic == 0x35504C42u && savedLen == (int)sizeof(BLProfile)) {
+        if (magic == 0x36504C42u && savedLen == (int)sizeof(BLProfile)) {
             m_copy(&a->prof, savedData, (unsigned)sizeof(BLProfile));
-        } else if ((magic == 0x34504C42u || magic == 0x33504C42u || magic == 0x32504C42u || magic == 0x31504C42u) && savedLen < (int)sizeof(BLProfile)) {
-            // Migrate v0.14..v0.48 ('BLP1'..'BLP4') cleanly to 'BLP5' (preserves progress; defaults new effects OFF)
+        } else if ((magic == 0x35504C42u || magic == 0x34504C42u || magic == 0x33504C42u || magic == 0x32504C42u || magic == 0x31504C42u) && savedLen < (int)sizeof(BLProfile)) {
+            // Migrate v0.14..v0.49 ('BLP1'..'BLP5') cleanly to 'BLP6' (preserves progress; defaults new Dev Intro/Outro to AUTO=0)
             m_copy(&a->prof, savedData, (unsigned)savedLen);
-            a->prof.magic = 0x35504C42u;
-            a->prof.cpsOpt = 1;
-            a->prof.sceneAnimOpt = 1;
-            if (a->prof.shadowOpt == 0) a->prof.shadowOpt = 1;
-            if (magic != 0x34504C42u && magic != 0x33504C42u) {
+            a->prof.magic = 0x36504C42u;
+            if (magic != 0x35504C42u) {
+                a->prof.cpsOpt = 1;
+                a->prof.sceneAnimOpt = 1;
+                if (a->prof.shadowOpt == 0) a->prof.shadowOpt = 1;
+            }
+            if (magic != 0x35504C42u && magic != 0x34504C42u && magic != 0x33504C42u) {
                 for (int i = 0; i < BL_NUM_EXP_UNLOCKS && i < 44; ++i) {
                     if (a->prof.unlockDone[i]) {
                         int uid = KStoryExpUnlocks[i].id;
@@ -821,8 +823,8 @@ void BLApp_Init(BLApp* a, BLCanvas* cv, BLGuiTexPack* tex, const BLGuiRes* gui, 
     } else if (savedData && savedLen >= 4) {
         unsigned origMagic = 0;
         m_copy(&origMagic, savedData, 4);
-        // Upgrade v0.48 BLP4 unmodified default (2/8/4/6/5/0) to v0.49 default Kick='*'
-        if (origMagic != 0x35504C42u &&
+        // Upgrade v0.48 BLP4 unmodified default (2/8/4/6/5/0) to v0.49+ default Kick='*'
+        if (origMagic != 0x35504C42u && origMagic != 0x36504C42u &&
             a->prof.keyMap[BLACT_UP] == '2' && a->prof.keyMap[BLACT_DOWN] == '8' &&
             a->prof.keyMap[BLACT_LEFT] == '4' && a->prof.keyMap[BLACT_RIGHT] == '6' &&
             a->prof.keyMap[BLACT_PUNCH] == '5' && a->prof.keyMap[BLACT_KICK] == '0') {
@@ -2904,7 +2906,7 @@ void BLApp_OnKey(BLApp* a, BLNavKey key) {
         }
 
         case BLSCR_QUIT_CONFIRM: {
-            if (key == BLKEY_UP || key == BLKEY_DOWN) { a->sel ^= 1; play_sfx(a, SFX_MOVE); }
+            if (key == BLKEY_UP || key == BLKEY_DOWN || key == BLKEY_LEFT || key == BLKEY_RIGHT) { a->sel ^= 1; play_sfx(a, SFX_MOVE); }
             else if (key == BLKEY_BACK) { play_sfx(a, SFX_MOVE); goto_screen(a, BLSCR_MAINMENU, 5); }
             else if (key == BLKEY_OK) {
                 if (a->sel == 1) {
@@ -3007,14 +3009,14 @@ static void draw_ngocsang_dragon_title(BLCanvas* cv) {
             if (!nib) continue;
             int dx = dx0 + x + 1;
             if (dx < cl.x0 || dx >= cl.x1) continue;
-            unsigned invA = 256u - (nib * 14u); // max ~82% shadow opacity
+            unsigned invA = 256u - (nib * 15u); // crisp dark ink shadow
             unsigned d = drow[dx];
             unsigned rb = (((d & 0x00FF00FFu) * invA) >> 8) & 0x00FF00FFu;
             unsigned g_ = (((d & 0x0000FF00u) * invA) >> 8) & 0x0000FF00u;
             drow[dx] = 0xFF000000u | rb | g_;
         }
     }
-    // Pass 2: authentic DRAGON WARRIOR white brush calligraphy foreground
+    // Pass 2: authentic BRUCE LEE distressed-block white lettering (NO underline)
     for (int y = 0; y < sh; ++y) {
         int dy = dy0 + y;
         if (dy < cl.y0 || dy >= cl.y1) continue;
@@ -3036,15 +3038,6 @@ static void draw_ngocsang_dragon_title(BLCanvas* cv) {
                 drow[dx] = 0xFF000000u | rb | g_;
             }
         }
-    }
-    // Classic crisp white underline matching the original Main Menu title slot
-    int uy = dy0 + sh + 1;
-    if (uy >= cl.y0 && uy < cl.y1) {
-        int ux0 = cl.x0 > 0 ? cl.x0 : 0;
-        int ux1 = dx0 + sw + 4;
-        if (ux1 > cl.x1) ux1 = cl.x1;
-        unsigned* urow = cv->fb + uy * stride;
-        for (int x = ux0; x < ux1; ++x) urow[x] = 0xFFFFFFFFu;
     }
 }
 
@@ -3073,7 +3066,7 @@ void BLApp_Render(BLApp* a) {
             ui_widget_rect(a, "mainmenu", "logo", &lx, &ly, &lw, &lh);
             draw_picture(a, "bl_gui_logo_little", lx, ly, lw, lh, true, 0, 0, 0, 0, 255);
 
-            // Replace MAIN MENU title with authentic DRAGON WARRIOR brush-calligraphy "NGỌC SANG" (no NS badge)
+            // Replace MAIN MENU title with authentic BRUCE LEE distressed-block "NGỌC SANG" (no underline)
             draw_ngocsang_dragon_title(cv);
 
             float mx = 130, my = 50, mw = 350, mh = 220;

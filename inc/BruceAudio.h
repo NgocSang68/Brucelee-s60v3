@@ -8,6 +8,9 @@
 # if __has_include(<mda/common/audio.h>)
 #  include <mda/common/audio.h>     // TMdaAudioDataSettings (the S60 3rd FP2 build log showed MdaAudioOutputStream.h alone does not declare it)
 # endif
+# if __has_include(<mmf/common/mmffourcc.h>)
+#  include <mmf/common/mmffourcc.h> // KMMFFourCCCodePCM16
+# endif
 #endif
 #include "bl4audio.h"
 
@@ -33,8 +36,13 @@ public:
     void Pump();                                           // call every frame: keeps the output stream fed
     void SetPaused(TBool aPaused);
     TBool Ready() const { return iReady; }
+    TBool Stereo() const { return iStereo; }
+    TBool BankOk() const { return iBankOk; }
+    TBool MusOk() const { return iMusOk; }
     TInt  Underruns() const { return iUnder; }
     TInt  Rate() const { return iRate; }
+    TInt  LastErr() const { return iLastErr; }
+    TInt  ModeIdx() const { return iModeTry; }
     // MMdaAudioOutputStreamCallback
     void MaoscOpenComplete(TInt aError);
     void MaoscBufferCopied(TInt aError, const TDesC8& aBuffer);
@@ -53,8 +61,8 @@ private:
     CMdaAudioOutputStream* iStream;
     TMdaAudioDataSettings iSettings;
     BAMixer iMix;
-    TBool iReady, iOpening, iPaused;
-    TInt iRate, iRateTry, iOut, iUnder, iNeedPump, iHwVolStep;
+    TBool iReady, iOpening, iPaused, iStereo;
+    TInt iRate, iModeTry, iOpenKind, iLastErr, iOut, iUnder, iNeedPump, iHwVolStep;
     TUint8* iBuf[KBufs]; TBool iBufBusy[KBufs]; TPtr8* iBufPtr[KBufs];     // TPtr8 has no default constructor: allocated in ConstructL
     RFs iFs; RFile iBankF; TBool iBankOk;
     TInt iNSnd, iBankRate; TUint32 iOffDir, iOffPcm;
